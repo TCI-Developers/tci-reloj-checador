@@ -1,0 +1,4 @@
+-keep class com.it_nomads.fluttersecurestorage.** { *; }
+-keep class com.google.crypto.tink.** { *; }
+-keep class org.tensorflow.lite.** { *; }
+-keep class com.google.mlkit.** { *; }
