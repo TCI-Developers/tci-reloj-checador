@@ -32,8 +32,8 @@ class _CheckInScreenState extends State<CheckInScreen> {
   Map<String, dynamic>? _feedbackBanner;
   Timer? _bannerTimer;
 
-  // Umbral estricto para evitar falsos positivos con personas no registradas
-  static const double _strictThreshold = 0.75;
+  // Umbral estricto para MobileFaceNet (L2): < 0.58 misma persona, > 0.65 persona distinta
+  static const double _strictThreshold = 0.62;
 
   @override
   void initState() {
@@ -44,7 +44,6 @@ class _CheckInScreenState extends State<CheckInScreen> {
 
   Future<void> _initDataAndSync() async {
     await _refreshPendingCount();
-    // Intenta subir en segundo plano cualquier checada pendiente de sesiones previas
     final ApiResult syncResult =
         await _employeeService.syncPendingAttendances();
     if (!mounted) return;
@@ -99,6 +98,10 @@ class _CheckInScreenState extends State<CheckInScreen> {
 
     await controller.initialize();
 
+    try {
+      await controller.setFlashMode(FlashMode.off);
+    } catch (_) {}
+
     if (!mounted) {
       await controller.dispose();
       return;
@@ -147,7 +150,6 @@ class _CheckInScreenState extends State<CheckInScreen> {
       };
     });
 
-    // Se limpia automáticamente tras 4 segundos para el siguiente empleado
     _bannerTimer = Timer(const Duration(seconds: 4), () {
       if (!mounted) return;
       setState(() => _feedbackBanner = null);
@@ -217,6 +219,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
   EmployeeModel? _findBestMatch(List<double> capturedEmbedding) {
     EmployeeModel? bestMatch;
     double lowestDistance = double.infinity;
+    double secondLowestDistance = double.infinity;
 
     for (final EmployeeModel emp in _registeredEmployees) {
       if (emp.faceEmbedding == null || emp.faceEmbedding!.isEmpty) continue;
@@ -227,12 +230,23 @@ class _CheckInScreenState extends State<CheckInScreen> {
       );
 
       if (distance < lowestDistance) {
+        secondLowestDistance = lowestDistance;
         lowestDistance = distance;
         bestMatch = emp;
+      } else if (distance < secondLowestDistance) {
+        secondLowestDistance = distance;
       }
     }
 
+    debugPrint(
+      '[TimeGate] Mejor match: ${bestMatch?.name ?? "ninguno"} | distancia: ${lowestDistance.toStringAsFixed(4)} (umbral: $_strictThreshold)',
+    );
+
     if (bestMatch != null && lowestDistance <= _strictThreshold) {
+      if (_registeredEmployees.length > 1 &&
+          (secondLowestDistance - lowestDistance) < 0.08) {
+        return null;
+      }
       return bestMatch;
     }
     return null;
@@ -257,11 +271,15 @@ class _CheckInScreenState extends State<CheckInScreen> {
       _feedbackBanner = null;
     });
 
+    final Future<String?> liveCoordsFuture = _employeeService
+        .fetchLiveCoordinates()
+        .then<String?>((String value) => value)
+        .catchError((_) => null);
+
     try {
       final XFile picture = await _cameraController!.takePicture();
       final File imageFile = File(picture.path);
 
-      // 1. Extraer embedding facial en vivo
       final embeddingResult =
           await _faceService.extractEmbeddingFromFile(imageFile);
 
@@ -279,7 +297,6 @@ class _CheckInScreenState extends State<CheckInScreen> {
       final List<double> capturedEmbedding =
           embeddingResult['embedding'] as List<double>;
 
-      // 2. Comparar contra los vectores cacheados de la sucursal
       final EmployeeModel? matchedEmployee = _findBestMatch(capturedEmbedding);
 
       if (matchedEmployee == null) {
@@ -294,13 +311,13 @@ class _CheckInScreenState extends State<CheckInScreen> {
         return;
       }
 
-      // 3. Registrar asistencia + coordenadas GPS (online o en cola offline)
+      final String? preFetchedCoords = await liveCoordsFuture;
+
       final apiResult = await _employeeService.registerAttendance(
         userId: matchedEmployee.id,
         isCheckIn: _isCheckIn,
+        preFetchedCoordinates: preFetchedCoords,
       );
-
-      await _refreshPendingCount();
 
       if (!mounted) return;
       setState(() => _isProcessing = false);
@@ -336,6 +353,8 @@ class _CheckInScreenState extends State<CheckInScreen> {
           subtitle: apiResult['message'].toString(),
         );
       }
+
+      await _refreshPendingCount();
     } catch (e) {
       if (!mounted) return;
       setState(() => _isProcessing = false);
@@ -358,7 +377,6 @@ class _CheckInScreenState extends State<CheckInScreen> {
     return AppTheme.accentAmber;
   }
 
-  /// Selector ENTRADA / SALIDA + contador de caché y checadas pendientes
   Widget _buildModeAndCacheHeader() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -446,7 +464,6 @@ class _CheckInScreenState extends State<CheckInScreen> {
     );
   }
 
-  /// Visor de cámara con óvalo guía proporcional al contenedor
   Widget _buildCameraViewport(bool hasMultipleCameras) {
     return ClipRRect(
       borderRadius: BorderRadius.circular(20),
@@ -555,7 +572,6 @@ class _CheckInScreenState extends State<CheckInScreen> {
     );
   }
 
-  /// Banner de resultado + botón principal de acción
   Widget _buildFeedbackAndActionButton(bool hasSuccessBanner) {
     final bool isOfflineBanner =
         _feedbackBanner != null && _feedbackBanner!['isOffline'] == true;

@@ -9,7 +9,7 @@ typedef LoginResult = Map< String, dynamic >;
 
 class AuthService {
   static const String baseUrl =
-      'https://ee61-187-142-108-25.ngrok-free.app/api';
+      'https://edb2-187-142-108-25.ngrok-free.app/api';
 
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
 

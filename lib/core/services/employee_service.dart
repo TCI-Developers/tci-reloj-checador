@@ -11,11 +11,12 @@ import 'auth_service.dart';
 import 'session_guard.dart';
 
 typedef ApiResult = Map<String, dynamic>;
+typedef HeadersMap = Map<String, String>;
 
 class EmployeeService {
   final AuthService _authService = AuthService();
 
-  Future<Map<String, String>> _getHeaders() async  {
+  Future<HeadersMap> _getHeaders() async {
     final String? token = await _authService.getToken();
     return <String, String>{
       'Accept': 'application/json',
@@ -25,24 +26,20 @@ class EmployeeService {
     };
   }
 
-  /// Directorio persistente privado de la app (Android no lo borra al limpiar caché)
   Future<Directory> _getPersistentDir() async {
     return await getApplicationDocumentsDirectory();
   }
 
-  /// Archivo local de caché de empleados por sucursal
   Future<File> _getCacheFile(int sucursalId) async {
     final Directory dir = await _getPersistentDir();
     return File('${dir.path}/timegate_cache_$sucursalId.json');
   }
 
-  /// Archivo local de cola de checadas pendientes por sucursal
   Future<File> _getPendingChecksFile(int sucursalId) async {
     final Directory dir = await _getPersistentDir();
     return File('${dir.path}/pending_checks_$sucursalId.json');
   }
 
-  /// Guarda la lista de empleados en caché local persistente
   Future<void> _saveEmployeesToCache(
       int sucursalId, List<EmployeeModel> employees) async {
     final File file = await _getCacheFile(sucursalId);
@@ -51,7 +48,6 @@ class EmployeeService {
     await file.writeAsString(jsonEncode(jsonList));
   }
 
-  /// Lee los empleados desde la caché local (si existe)
   Future<List<EmployeeModel>?> getCachedEmployees(int sucursalId) async {
     try {
       final File file = await _getCacheFile(sucursalId);
@@ -70,7 +66,6 @@ class EmployeeService {
     }
   }
 
-  /// Lee el arreglo de checadas pendientes guardadas localmente
   Future<List<ApiResult>> _readPendingQueue(int sucursalId) async {
     try {
       final File file = await _getPendingChecksFile(sucursalId);
@@ -88,7 +83,6 @@ class EmployeeService {
     }
   }
 
-  /// Sobrescribe o borra el archivo de cola pendiente según queden registros
   Future<void> _writePendingQueue(
       int sucursalId, List<ApiResult> queue) async {
     final File file = await _getPendingChecksFile(sucursalId);
@@ -101,7 +95,6 @@ class EmployeeService {
     await file.writeAsString(jsonEncode(queue));
   }
 
-  /// Agrega una checada al final de la cola offline
   Future<int> _enqueuePendingCheck(int sucursalId, ApiResult payload) async {
     final List<ApiResult> queue = await _readPendingQueue(sucursalId);
     queue.add(payload);
@@ -109,7 +102,6 @@ class EmployeeService {
     return queue.length;
   }
 
-  /// Devuelve cuántas checadas están pendientes de sincronizar en la sucursal actual
   Future<int> getPendingChecksCount() async {
     final SessionModel? session = await _authService.getSavedSession();
     if (session == null) return 0;
@@ -117,8 +109,6 @@ class EmployeeService {
     return queue.length;
   }
 
-  /// Determina si la respuesta del backend indica un rechazo definitivo de negocio
-  /// (por ejemplo: HTTP 200 con {"status": "error", "message": "Ya existe Check In activo"})
   bool _isDefinitiveServerRejection(int statusCode, ApiResult data) {
     final String statusStr = data['status']?.toString().toLowerCase() ?? '';
     final String messageStr = data['message']?.toString().toLowerCase() ?? '';
@@ -134,7 +124,6 @@ class EmployeeService {
       return true;
     }
 
-    // Errores de validación o conflicto de negocio (400, 409, 422)
     if (statusCode == 400 || statusCode == 409 || statusCode == 422) {
       return true;
     }
@@ -142,9 +131,6 @@ class EmployeeService {
     return false;
   }
 
-  /// Sube todas las checadas pendientes en orden y las borra del almacenamiento local.
-  /// Descarta definitivamente las rechazadas por reglas del backend (ej. duplicadas)
-  /// y conserva las que fallen por error temporal de conexión.
   Future<ApiResult> syncPendingAttendances() async {
     final SessionModel? session = await _authService.getSavedSession();
     if (session == null) {
@@ -168,7 +154,7 @@ class EmployeeService {
     }
 
     final Uri url = Uri.parse('${AuthService.baseUrl}/checks');
-    final Map<String, String> headers = await _getHeaders();
+    final HeadersMap headers = await _getHeaders();
     int syncedCount = 0;
     int discardedCount = 0;
 
@@ -196,7 +182,6 @@ class EmployeeService {
           };
         }
 
-        // Error temporal del servidor (5xx) o túnel ngrok caído: conservar en cola
         if (response.statusCode >= 500) {
           await _writePendingQueue(session.idSucursal, remainingQueue);
           return <String, dynamic>{
@@ -218,7 +203,6 @@ class EmployeeService {
             }
           }
         } catch (_) {
-          // Si no es JSON válido en un 200/502 de proxy, conservar para reintento
           await _writePendingQueue(session.idSucursal, remainingQueue);
           return <String, dynamic>{
             'success': false,
@@ -239,22 +223,18 @@ class EmployeeService {
         if (!isRejectedByBusiness &&
             (response.statusCode == 200 || response.statusCode == 201) &&
             (isOkStatus || data['status'] == null)) {
-          // Confirmada en base de datos: eliminar de la cola local
           if (remainingQueue.isNotEmpty) {
             remainingQueue.removeAt(0);
           }
           syncedCount++;
           await _writePendingQueue(session.idSucursal, remainingQueue);
         } else if (isRejectedByBusiness) {
-          // Rechazada definitivamente por el servidor (ej. "Ya existe Check In activo"):
-          // se elimina de la cola para no bloquear futuros registros
           if (remainingQueue.isNotEmpty) {
             remainingQueue.removeAt(0);
           }
           discardedCount++;
           await _writePendingQueue(session.idSucursal, remainingQueue);
         } else {
-          // Otro código HTTP inesperado (ej. 404/429): conservar en cola
           await _writePendingQueue(session.idSucursal, remainingQueue);
           return <String, dynamic>{
             'success': false,
@@ -330,7 +310,6 @@ class EmployeeService {
     };
   }
 
-  /// Obtiene empleados usando caché local primero, o forzando descarga desde Laravel
   Future<ApiResult> getEmployeesByBranch({bool forceRefresh = false}) async {
     final SessionModel? session = await _authService.getSavedSession();
     if (session == null) {
@@ -408,7 +387,6 @@ class EmployeeService {
     }
   }
 
-  /// POST /api/registro-facial y actualiza la caché local automáticamente
   Future<ApiResult> registerFaceEmbedding({
     required int userId,
     required List<double> embedding,
@@ -483,14 +461,10 @@ class EmployeeService {
     }
   }
 
-  /// Obtiene las coordenadas actuales como "lat,lng" (6 decimales).
-  /// En modo avión o sin asistencia de red, captura cualquier timeout o
-  /// excepción nativa de Geolocator ("Future not completed") y recurre a
-  /// getLastKnownPosition() o coordenadas de respaldo offline.
-  Future<String> _getCurrentCoordinates() async {
+  Future<String> fetchLiveCoordinates() async {
     final bool serviceEnabled =
         await Geolocator.isLocationServiceEnabled().timeout(
-      const Duration(seconds: 4),
+      const Duration(seconds: 2),
       onTimeout: () => false,
     );
 
@@ -502,7 +476,7 @@ class EmployeeService {
 
     LocationPermission permission =
         await Geolocator.checkPermission().timeout(
-      const Duration(seconds: 4),
+      const Duration(seconds: 2),
       onTimeout: () => LocationPermission.denied,
     );
 
@@ -520,23 +494,20 @@ class EmployeeService {
       );
     }
 
-    // 1. Intentar posición actual con ventana corta (en modo avión el GPS puro
-    //    puede tardar o lanzar "Future not completed" desde el plugin nativo).
     try {
       final Position position = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.medium,
+          accuracy: LocationAccuracy.high,
         ),
-      ).timeout(const Duration(seconds: 5));
+      ).timeout(const Duration(milliseconds: 1200));
 
       return '${position.latitude.toStringAsFixed(6)},'
           '${position.longitude.toStringAsFixed(6)}';
     } catch (_) {
-      // 2. Fallback: última ubicación conocida en caché del SO (instantánea y offline)
       try {
         final Position? lastPosition =
             await Geolocator.getLastKnownPosition().timeout(
-          const Duration(seconds: 3),
+          const Duration(seconds: 1),
           onTimeout: () => null,
         );
 
@@ -544,17 +515,12 @@ class EmployeeService {
           return '${lastPosition.latitude.toStringAsFixed(6)},'
               '${lastPosition.longitude.toStringAsFixed(6)}';
         }
-      } catch (_) {
-        // Ignorar fallo en getLastKnownPosition y usar respaldo offline
-      }
+      } catch (_) {}
 
-      // 3. Respaldo offline para evitar bloquear la checada en modo avión
-      //    cuando el dispositivo no tiene caché previa de ubicación.
       return '0.000000,0.000000';
     }
   }
 
-  /// Helper para construir la respuesta estándar cuando la checada se guarda offline
   Future<ApiResult> _saveOfflineAndBuildResult({
     required int sucursalId,
     required ApiResult payload,
@@ -575,12 +541,10 @@ class EmployeeService {
     };
   }
 
-  /// Registra Entrada (isCheckIn = true) o Salida (isCheckIn = false).
-  /// Si no hay internet, guarda la checada en almacenamiento local persistente
-  /// y sincroniza automáticamente las pendientes en cuanto haya red.
   Future<ApiResult> registerAttendance({
     required int userId,
     required bool isCheckIn,
+    String? preFetchedCoordinates,
   }) async {
     final SessionModel? session = await _authService.getSavedSession();
     if (session == null) {
@@ -593,7 +557,7 @@ class EmployeeService {
 
     late final String coordinates;
     try {
-      coordinates = await _getCurrentCoordinates();
+      coordinates = preFetchedCoordinates ?? await fetchLiveCoordinates();
     } catch (e) {
       return <String, dynamic>{
         'success': false,
@@ -612,25 +576,25 @@ class EmployeeService {
       },
     };
 
-    // 1. Intentar sincronizar primero las checadas pendientes anteriores.
-    //    Si alguna fue rechazada definitivamente (ej. "Ya existe Check In activo"),
-    //    syncPendingAttendances() la descarta y deja remaining == 0.
-    final ApiResult preSync = await syncPendingAttendances();
-    final int remainingBeforeCurrent = (preSync['remaining'] as int?) ?? 0;
+    final int pendingInDisk = await getPendingChecksCount();
+    int syncedPrevious = 0;
 
-    // Si aún quedan pendientes en cola, significa que no hubo conexión con el servidor:
-    // encolamos también la checada actual sin perder el orden FIFO.
-    if (remainingBeforeCurrent > 0) {
-      return await _saveOfflineAndBuildResult(
-        sucursalId: session.idSucursal,
-        payload: payload,
-        isCheckIn: isCheckIn,
-        timestamp: nowFormatted,
-        coordinates: coordinates,
-      );
+    if (pendingInDisk > 0) {
+      final ApiResult preSync = await syncPendingAttendances();
+      syncedPrevious = (preSync['synced'] as int?) ?? 0;
+      final int remainingBeforeCurrent = (preSync['remaining'] as int?) ?? 0;
+
+      if (remainingBeforeCurrent > 0) {
+        return await _saveOfflineAndBuildResult(
+          sucursalId: session.idSucursal,
+          payload: payload,
+          isCheckIn: isCheckIn,
+          timestamp: nowFormatted,
+          coordinates: coordinates,
+        );
+      }
     }
 
-    // 2. Intentar enviar la checada actual directamente a Laravel
     final Uri url = Uri.parse('${AuthService.baseUrl}/checks');
 
     try {
@@ -650,7 +614,6 @@ class EmployeeService {
         };
       }
 
-      // Error temporal del servidor (5xx): guardar offline para no perder la checada
       if (response.statusCode >= 500) {
         return await _saveOfflineAndBuildResult(
           sucursalId: session.idSucursal,
@@ -689,7 +652,6 @@ class EmployeeService {
       if (!isRejectedByBusiness &&
           (response.statusCode == 200 || response.statusCode == 201) &&
           (isOkStatus || data['status'] == null)) {
-        final int syncedPrevious = (preSync['synced'] as int?) ?? 0;
         return <String, dynamic>{
           'success': true,
           'offline': false,
