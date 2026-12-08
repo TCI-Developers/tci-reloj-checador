@@ -8,6 +8,17 @@ import 'package:tflite_flutter/tflite_flutter.dart';
 
 typedef EmbeddingResult = Map<String, dynamic>;
 
+enum FaceRegistrationStep {
+  centro('1/5: Mira de frente al centro'),
+  arriba('2/5: Levanta un poco la mirada'),
+  abajo('3/5: Baja un poco la mirada'),
+  izquierda('4/5: Gira levemente a la izquierda'),
+  derecha('5/5: Gira levemente a la derecha');
+
+  final String instruction;
+  const FaceRegistrationStep(this.instruction);
+}
+
 class FaceRecognitionService {
   Interpreter? _interpreter;
   IsolateInterpreter? _isolateInterpreter;
@@ -22,7 +33,7 @@ class FaceRecognitionService {
 
   static const int inputSize = 112;
   static const int embeddingSize = 192;
-  static const double threshold = 0.62;
+  static const double threshold = 0.65;
 
   Future<void> loadModel() async {
     if (_interpreter != null && _isolateInterpreter != null) return;
@@ -36,7 +47,12 @@ class FaceRecognitionService {
     );
   }
 
-  Future<EmbeddingResult> extractEmbeddingFromFile(File imageFile) async {
+  /// Si [requiredStep] se envía (pantalla de registro), valida que el ángulo
+  /// de la cabeza corresponda al paso actual antes de extraer el vector.
+  Future<EmbeddingResult> extractEmbeddingFromFile(
+    File imageFile, {
+    FaceRegistrationStep? requiredStep,
+  }) async {
     try {
       await loadModel();
 
@@ -46,7 +62,7 @@ class FaceRecognitionService {
       if (faces.isEmpty) {
         return <String, dynamic>{
           'success': false,
-          'message': 'No se detectó ningún rostro. Mira de frente a la cámara.',
+          'message': 'No se detectó ningún rostro. Mira hacia la cámara.',
         };
       }
 
@@ -58,6 +74,17 @@ class FaceRecognitionService {
       }
 
       final Face face = faces.first;
+
+      if (requiredStep != null) {
+        final String? angleError = _validateStepAngle(face, requiredStep);
+        if (angleError != null) {
+          return <String, dynamic>{
+            'success': false,
+            'message': angleError,
+          };
+        }
+      }
+
       final int left = face.boundingBox.left.toInt();
       final int top = face.boundingBox.top.toInt();
       final int width = face.boundingBox.width.toInt();
@@ -113,6 +140,60 @@ class FaceRecognitionService {
     }
   }
 
+  String? _validateStepAngle(Face face, FaceRegistrationStep step) {
+    final double pitch = face.headEulerAngleX ?? 0.0; // + arriba, - abajo
+    final double yaw = face.headEulerAngleY ?? 0.0; // giro horizontal
+    final double roll = face.headEulerAngleZ ?? 0.0; // inclinación lateral
+
+    if (roll.abs() > 15.0) {
+      return 'Mantén la cabeza derecha sin ladearla.';
+    }
+
+    switch (step) {
+      case FaceRegistrationStep.centro:
+        if (pitch.abs() > 9.0 || yaw.abs() > 9.0) {
+          return 'Mira directamente al centro de la cámara.';
+        }
+        return null;
+
+      case FaceRegistrationStep.arriba:
+        if (pitch < 9.0) {
+          return 'Levanta un poco más la barbilla hacia arriba.';
+        }
+        if (pitch > 26.0 || yaw.abs() > 12.0) {
+          return 'No subas tanto la cabeza y mantén la vista al centro.';
+        }
+        return null;
+
+      case FaceRegistrationStep.abajo:
+        if (pitch > -9.0) {
+          return 'Baja un poco más la mirada hacia abajo.';
+        }
+        if (pitch < -26.0 || yaw.abs() > 12.0) {
+          return 'No bajes tanto la cabeza y mantén la vista al centro.';
+        }
+        return null;
+
+      case FaceRegistrationStep.izquierda:
+        if (yaw < 10.0) {
+          return 'Gira un poco más tu rostro hacia la izquierda.';
+        }
+        if (yaw > 28.0 || pitch.abs() > 12.0) {
+          return 'Gira solo levemente a la izquierda sin subir ni bajar.';
+        }
+        return null;
+
+      case FaceRegistrationStep.derecha:
+        if (yaw > -10.0) {
+          return 'Gira un poco más tu rostro hacia la derecha.';
+        }
+        if (yaw < -28.0 || pitch.abs() > 12.0) {
+          return 'Gira solo levemente a la derecha sin subir ni bajar.';
+        }
+        return null;
+    }
+  }
+
   static List<List<List<List<double>>>>? _preprocessFaceFromPath({
     required String imagePath,
     required int left,
@@ -130,14 +211,17 @@ class FaceRecognitionService {
 
     final img.Image orientedImage = img.bakeOrientation(originalImage);
 
-    // 15% de margen alrededor del rostro para capturar contorno completo
-    final int padX = (boxWidth * 0.15).round();
-    final int padY = (boxHeight * 0.15).round();
+    // Recorte cuadrado 1:1 basado en el lado mayor + 15% de margen
+    // Evita deformaciones verticales al mirar desde arriba o abajo
+    final double centerX = left + (boxWidth / 2.0);
+    final double centerY = top + (boxHeight / 2.0);
+    final int squareSide = (max(boxWidth, boxHeight) * 1.15).round();
+    final int halfSide = (squareSide / 2.0).round();
 
-    final int x = max(0, left - padX);
-    final int y = max(0, top - padY);
-    final int w = min(orientedImage.width - x, boxWidth + (padX * 2));
-    final int h = min(orientedImage.height - y, boxHeight + (padY * 2));
+    final int x = max(0, (centerX - halfSide).round());
+    final int y = max(0, (centerY - halfSide).round());
+    final int w = min(orientedImage.width - x, squareSide);
+    final int h = min(orientedImage.height - y, squareSide);
 
     if (w <= 0 || h <= 0) return null;
 
@@ -203,6 +287,22 @@ class FaceRecognitionService {
       sum += diff * diff;
     }
     return sqrt(sum);
+  }
+
+  /// Compara el rostro actual contra todos los ángulos registrados del empleado
+  /// y retorna la menor distancia encontrada.
+  double calculateMinDistance(
+    List<double> currentEmb,
+    List<List<double>> registeredEmbeddings,
+  ) {
+    double minDistance = double.infinity;
+    for (final List<double> registered in registeredEmbeddings) {
+      final double dist = calculateDistance(currentEmb, registered);
+      if (dist < minDistance) {
+        minDistance = dist;
+      }
+    }
+    return minDistance;
   }
 
   void dispose() {

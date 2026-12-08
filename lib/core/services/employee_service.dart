@@ -389,7 +389,7 @@ class EmployeeService {
 
   Future<ApiResult> registerFaceEmbedding({
     required int userId,
-    required List<double> embedding,
+    required List<List<double>> embeddings,
   }) async {
     final SessionModel? session = await _authService.getSavedSession();
     if (session == null) {
@@ -410,7 +410,7 @@ class EmployeeService {
             body: jsonEncode(<String, dynamic>{
               'user_id': userId,
               'id_sucursal': session.idSucursal,
-              'face_embedding': embedding,
+              'face_embedding': embeddings,
             }),
           )
           .timeout(const Duration(seconds: 15));

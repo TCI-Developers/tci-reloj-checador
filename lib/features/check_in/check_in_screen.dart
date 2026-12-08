@@ -32,8 +32,8 @@ class _CheckInScreenState extends State<CheckInScreen> {
   Map<String, dynamic>? _feedbackBanner;
   Timer? _bannerTimer;
 
-  // Umbral estricto para MobileFaceNet (L2): < 0.58 misma persona, > 0.65 persona distinta
-  static const double _strictThreshold = 0.62;
+  // Umbral multi-ángulo para MobileFaceNet (L2)
+  static const double _strictThreshold = FaceRecognitionService.threshold;
 
   @override
   void initState() {
@@ -186,7 +186,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
           result['employees'] as List<EmployeeModel>;
       final List<EmployeeModel> withFaces = all
           .where((EmployeeModel e) =>
-              e.faceEmbedding != null && e.faceEmbedding!.isNotEmpty)
+              e.faceEmbeddings != null && e.faceEmbeddings!.isNotEmpty)
           .toList();
 
       setState(() {
@@ -222,11 +222,11 @@ class _CheckInScreenState extends State<CheckInScreen> {
     double secondLowestDistance = double.infinity;
 
     for (final EmployeeModel emp in _registeredEmployees) {
-      if (emp.faceEmbedding == null || emp.faceEmbedding!.isEmpty) continue;
+      if (emp.faceEmbeddings == null || emp.faceEmbeddings!.isEmpty) continue;
 
-      final double distance = _faceService.calculateDistance(
+      final double distance = _faceService.calculateMinDistance(
         capturedEmbedding,
-        emp.faceEmbedding!,
+        emp.faceEmbeddings!,
       );
 
       if (distance < lowestDistance) {

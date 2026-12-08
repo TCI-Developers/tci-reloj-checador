@@ -28,11 +28,23 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
   List<EmployeeModel> _employees = <EmployeeModel>[];
   EmployeeModel? _selectedEmployee;
 
+  // Control de captura en 5 ángulos
+  final List<List<double>> _capturedEmbeddings = <List<double>>[];
+  bool _overwriteConfirmedForCurrent = false;
+
+  FaceRegistrationStep get _currentStep =>
+      FaceRegistrationStep.values[_capturedEmbeddings.length];
+
   @override
   void initState() {
     super.initState();
     _initCamera();
     _loadEmployees();
+  }
+
+  void _resetCaptureProgress() {
+    _capturedEmbeddings.clear();
+    _overwriteConfirmedForCurrent = false;
   }
 
   Future<void> _initCamera() async {
@@ -99,7 +111,10 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
   }
 
   Future<void> _loadEmployees() async {
-    setState(() => _isLoadingEmployees = true);
+    setState(() {
+      _isLoadingEmployees = true;
+      _resetCaptureProgress();
+    });
     final result =
         await _employeeService.getEmployeesByBranch(forceRefresh: true);
 
@@ -234,7 +249,7 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
             ),
           ),
           content: Text(
-            'El rostro de ${registeredEmployee.idEmpleado} - ${registeredEmployee.name} se guardó correctamente.',
+            'Los 5 ángulos de ${registeredEmployee.idEmpleado} - ${registeredEmployee.name} se guardaron correctamente.',
             textAlign: TextAlign.center,
             style: const TextStyle(fontSize: 15),
           ),
@@ -315,10 +330,11 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
 
     final EmployeeModel targetEmployee = _selectedEmployee!;
 
-    // Si el empleado ya tiene rostro registrado, pedir confirmación antes de sobrescribir
-    if (targetEmployee.tieneRostro) {
+    // Pedir confirmación solo en el primer paso si ya existe un rostro guardado
+    if (targetEmployee.tieneRostro && !_overwriteConfirmedForCurrent) {
       final bool shouldOverwrite = await _confirmOverwriteDialog(targetEmployee);
       if (!shouldOverwrite || !mounted) return;
+      _overwriteConfirmedForCurrent = true;
     }
 
     setState(() => _isProcessing = true);
@@ -327,8 +343,10 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
       final XFile picture = await _cameraController!.takePicture();
       final File imageFile = File(picture.path);
 
-      final embeddingResult =
-          await _faceService.extractEmbeddingFromFile(imageFile);
+      final embeddingResult = await _faceService.extractEmbeddingFromFile(
+        imageFile,
+        requiredStep: _currentStep,
+      );
 
       if (embeddingResult['success'] != true) {
         if (!mounted) return;
@@ -340,17 +358,34 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
       final List<double> embedding =
           embeddingResult['embedding'] as List<double>;
 
+      _capturedEmbeddings.add(embedding);
+
+      // Si aún faltan ángulos por capturar, avanzar al siguiente paso
+      if (_capturedEmbeddings.length < FaceRegistrationStep.values.length) {
+        if (!mounted) return;
+        setState(() => _isProcessing = false);
+        _showSnackBar(
+          'Ángulo ${_capturedEmbeddings.length}/5 capturado. Ahora: ${_currentStep.instruction}',
+          isError: false,
+        );
+        return;
+      }
+
+      // Ya tenemos los 5 ángulos: enviar al servidor
       final apiResult = await _employeeService.registerFaceEmbedding(
         userId: targetEmployee.id,
-        embedding: embedding,
+        embeddings: List<List<double>>.from(_capturedEmbeddings),
       );
 
       if (!mounted) return;
       setState(() => _isProcessing = false);
 
       if (apiResult['success'] == true) {
+        _resetCaptureProgress();
         await _showSuccessDialog(targetEmployee);
       } else {
+        // Si falló la red, conservamos los 5 vectores capturados para reintentar
+        _capturedEmbeddings.removeLast();
         _showSnackBar(apiResult['message'].toString(), isError: true);
       }
     } catch (e) {
@@ -426,10 +461,95 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
                 onChanged: _isProcessing
                     ? null
                     : (EmployeeModel? val) {
-                        setState(() => _selectedEmployee = val);
+                        setState(() {
+                          _selectedEmployee = val;
+                          _resetCaptureProgress();
+                        });
                       },
               ),
       ],
+    );
+  }
+
+  /// Indicador visual de progreso de los 5 ángulos
+  Widget _buildAngleProgressIndicator() {
+    const int totalSteps = 5;
+    final int completed = _capturedEmbeddings.length;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppTheme.primaryNavy.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: AppTheme.primaryNavy.withValues(alpha: 0.2),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.face_retouching_natural_rounded,
+                color: AppTheme.primaryNavy,
+                size: 20,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _currentStep.instruction,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    color: AppTheme.primaryNavy,
+                    fontSize: 14,
+                  ),
+                ),
+              ),
+              if (completed > 0 && !_isProcessing)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () {
+                    setState(() => _resetCaptureProgress());
+                  },
+                  child: const Text(
+                    'Reiniciar',
+                    style: TextStyle(
+                      color: Colors.red,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: List<Widget>.generate(totalSteps, (int index) {
+              final bool isDone = index < completed;
+              final bool isCurrent = index == completed;
+              return Expanded(
+                child: Container(
+                  height: 6,
+                  margin: EdgeInsets.only(right: index < totalSteps - 1 ? 6 : 0),
+                  decoration: BoxDecoration(
+                    color: isDone
+                        ? Colors.green
+                        : isCurrent
+                            ? AppTheme.accentAmber
+                            : Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+              );
+            }),
+          ),
+        ],
+      ),
     );
   }
 
@@ -465,6 +585,30 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
                         ),
                       );
                     },
+                  ),
+                  Positioned(
+                    bottom: 14,
+                    left: 16,
+                    right: 16,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppTheme.primaryNavy.withValues(alpha: 0.88),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        _currentStep.instruction,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
                   ),
                   if (hasMultipleCameras)
                     Positioned(
@@ -517,8 +661,12 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
     );
   }
 
-  /// Botón Capturar y Guardar
+  /// Botón Capturar Ángulo / Guardar Registro
   Widget _buildCaptureButton() {
+    final int currentStepNumber = _capturedEmbeddings.length + 1;
+    final bool isLastStep =
+        currentStepNumber == FaceRegistrationStep.values.length;
+
     return ElevatedButton.icon(
       style: ElevatedButton.styleFrom(
         backgroundColor: AppTheme.accentAmber,
@@ -540,7 +688,11 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
             )
           : const Icon(Icons.camera_alt_rounded, size: 26),
       label: Text(
-        _isProcessing ? 'PROCESANDO ROSTRO...' : 'CAPTURAR Y REGISTRAR',
+        _isProcessing
+            ? 'PROCESANDO ÁNGULO...'
+            : isLastStep
+                ? 'CAPTURAR 5/5 Y GUARDAR'
+                : 'CAPTURAR ÁNGULO $currentStepNumber/5',
         style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
       ),
     );
@@ -583,6 +735,8 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         _buildEmployeeSelector(),
+                        const SizedBox(height: 16),
+                        _buildAngleProgressIndicator(),
                         const Spacer(),
                         _buildCaptureButton(),
                       ],
@@ -599,20 +753,13 @@ class _RegisterFaceScreenState extends State<RegisterFaceScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _buildEmployeeSelector(),
-                const SizedBox(height: 16),
-                const Text(
-                  '2. Centra el rostro dentro del marco:',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: AppTheme.primaryNavy,
-                    fontSize: 15,
-                  ),
-                ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 12),
+                _buildAngleProgressIndicator(),
+                const SizedBox(height: 12),
                 Expanded(
                   child: _buildCameraViewport(hasMultipleCameras),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
                 _buildCaptureButton(),
               ],
             ),
