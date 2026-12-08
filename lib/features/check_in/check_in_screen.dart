@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../core/models/employee_model.dart';
 import '../../core/services/employee_service.dart';
 import '../../core/services/face_recognition_service.dart';
@@ -24,15 +25,24 @@ class _CheckInScreenState extends State<CheckInScreen> {
 
   bool _isCameraReady = false;
   bool _isLoadingCache = true;
-  bool _isProcessing = false;
+  bool _isProcessingAttendance = false;
+  bool _isProcessingFrame = false;
+  bool _isCooldownActive = false;
   bool _isCheckIn = true; // true = ENTRADA (check_in), false = SALIDA (check_out)
 
   int _pendingChecksCount = 0;
   List<EmployeeModel> _registeredEmployees = <EmployeeModel>[];
   Map<String, dynamic>? _feedbackBanner;
   Timer? _bannerTimer;
+  Timer? _cooldownTimer;
 
-  // Umbral multi-ángulo para MobileFaceNet (L2)
+  // Control de detección continua manos libres
+  int _consecutiveValidFrames = 0;
+  int _consecutiveUnknownMatches = 0;
+  static const int _requiredStableFrames = 2;
+  String _liveStatusText = 'Coloca tu rostro dentro del óvalo';
+  bool _isFaceAligned = false;
+
   static const double _strictThreshold = FaceRecognitionService.threshold;
 
   @override
@@ -74,10 +84,21 @@ class _CheckInScreenState extends State<CheckInScreen> {
     }
   }
 
+  Future<void> _stopLiveStream() async {
+    if (_cameraController != null &&
+        _cameraController!.value.isStreamingImages) {
+      try {
+        await _cameraController!.stopImageStream();
+      } catch (_) {}
+    }
+    _isProcessingFrame = false;
+  }
+
   Future<void> _startCameraWithDirection(
       CameraLensDirection direction) async {
     if (_cameras.isEmpty) return;
 
+    await _stopLiveStream();
     setState(() => _isCameraReady = false);
 
     if (_cameraController != null) {
@@ -94,6 +115,9 @@ class _CheckInScreenState extends State<CheckInScreen> {
       selectedCamera,
       ResolutionPreset.medium,
       enableAudio: false,
+      imageFormatGroup: Platform.isAndroid
+          ? ImageFormatGroup.yuv420
+          : ImageFormatGroup.bgra8888,
     );
 
     await controller.initialize();
@@ -112,10 +136,182 @@ class _CheckInScreenState extends State<CheckInScreen> {
       _currentDirection = selectedCamera.lensDirection;
       _isCameraReady = true;
     });
+
+    await _startAutoRecognitionStream();
+  }
+
+  Future<void> _startAutoRecognitionStream() async {
+    if (_cameraController == null ||
+        !_cameraController!.value.isInitialized ||
+        _cameraController!.value.isStreamingImages) {
+      return;
+    }
+
+    await _cameraController!.startImageStream((CameraImage frame) async {
+      if (!mounted ||
+          _isProcessingFrame ||
+          _isProcessingAttendance ||
+          _isCooldownActive ||
+          _isLoadingCache ||
+          _registeredEmployees.isEmpty) {
+        return;
+      }
+
+      _isProcessingFrame = true;
+
+      try {
+        final EmbeddingResult result =
+            await _faceService.extractEmbeddingFromCameraImage(
+          cameraImage: frame,
+          cameraDescription: _cameraController!.description,
+          deviceOrientation: _cameraController!.value.deviceOrientation,
+        );
+
+        if (!mounted || _isProcessingAttendance || _isCooldownActive) return;
+
+        if (result['success'] == true) {
+          _consecutiveValidFrames++;
+          setState(() {
+            _isFaceAligned = true;
+            _liveStatusText = 'Identificando...';
+          });
+
+          if (_consecutiveValidFrames >= _requiredStableFrames) {
+            _consecutiveValidFrames = 0;
+            final List<double> capturedEmbedding =
+                result['embedding'] as List<double>;
+            await _processMatchedFace(capturedEmbedding);
+          }
+        } else {
+          _consecutiveValidFrames = 0;
+          _consecutiveUnknownMatches = 0;
+          if (_isFaceAligned ||
+              _liveStatusText != result['message'].toString()) {
+            setState(() {
+              _isFaceAligned = false;
+              _liveStatusText = result['message'].toString();
+            });
+          }
+        }
+      } catch (_) {
+        _consecutiveValidFrames = 0;
+      } finally {
+        _isProcessingFrame = false;
+      }
+    });
+  }
+
+  void _startCooldown({Duration duration = const Duration(seconds: 3)}) {
+    _cooldownTimer?.cancel();
+    setState(() {
+      _isCooldownActive = true;
+      _isFaceAligned = false;
+      _consecutiveValidFrames = 0;
+    });
+
+    _cooldownTimer = Timer(duration, () {
+      if (!mounted) return;
+      setState(() {
+        _isCooldownActive = false;
+        _consecutiveUnknownMatches = 0;
+        _liveStatusText = 'Coloca tu rostro dentro del óvalo';
+      });
+    });
+  }
+
+  Future<void> _processMatchedFace(List<double> capturedEmbedding) async {
+    final EmployeeModel? matchedEmployee = _findBestMatch(capturedEmbedding);
+
+    if (matchedEmployee == null) {
+      _consecutiveUnknownMatches++;
+      if (_consecutiveUnknownMatches >= 3) {
+        _consecutiveUnknownMatches = 0;
+        await HapticFeedback.vibrate();
+        _showFeedbackBanner(
+          isSuccess: false,
+          title: 'ROSTRO NO RECONOCIDO',
+          subtitle:
+              'Usuario no registrado en esta sucursal. Acércate e intenta de nuevo.',
+        );
+        _startCooldown(duration: const Duration(milliseconds: 2500));
+      }
+      return;
+    }
+
+    _consecutiveUnknownMatches = 0;
+    setState(() {
+      _isProcessingAttendance = true;
+      _feedbackBanner = null;
+      _liveStatusText = 'Registrando asistencia...';
+    });
+
+    try {
+      String? liveCoords;
+      try {
+        liveCoords = await _employeeService.fetchLiveCoordinates();
+      } catch (_) {
+        liveCoords = null;
+      }
+
+      final apiResult = await _employeeService.registerAttendance(
+        userId: matchedEmployee.id,
+        isCheckIn: _isCheckIn,
+        preFetchedCoordinates: liveCoords,
+      );
+
+      if (!mounted) return;
+      setState(() => _isProcessingAttendance = false);
+
+      if (apiResult['success'] == true) {
+        await HapticFeedback.mediumImpact();
+        final bool isOffline = apiResult['offline'] == true;
+        final int syncedPrevious = (apiResult['synced_previous'] as int?) ?? 0;
+
+        if (isOffline) {
+          final int pendingTotal = (apiResult['pending_count'] as int?) ?? 1;
+          _showFeedbackBanner(
+            isSuccess: true,
+            isOffline: true,
+            title: '${matchedEmployee.idEmpleado} - ${matchedEmployee.name}',
+            subtitle:
+                '${_isCheckIn ? 'ENTRADA' : 'SALIDA'} GUARDADA OFFLINE • ${apiResult['timestamp']} ($pendingTotal en cola)',
+          );
+        } else {
+          final String extraSync = syncedPrevious > 0
+              ? ' (+$syncedPrevious pendientes sincronizadas)'
+              : '';
+          _showFeedbackBanner(
+            isSuccess: true,
+            title: '${matchedEmployee.idEmpleado} - ${matchedEmployee.name}',
+            subtitle:
+                '${_isCheckIn ? 'ENTRADA' : 'SALIDA'} REGISTRADA • ${apiResult['timestamp']}$extraSync',
+          );
+        }
+      } else {
+        await HapticFeedback.vibrate();
+        _showFeedbackBanner(
+          isSuccess: false,
+          title: 'NO SE PUDO REGISTRAR CHECADA',
+          subtitle: apiResult['message'].toString(),
+        );
+      }
+
+      await _refreshPendingCount();
+      _startCooldown(duration: const Duration(milliseconds: 3500));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isProcessingAttendance = false);
+      _showFeedbackBanner(
+        isSuccess: false,
+        title: 'ERROR INESPERADO',
+        subtitle: e.toString(),
+      );
+      _startCooldown(duration: const Duration(seconds: 3));
+    }
   }
 
   Future<void> _toggleCamera() async {
-    if (_isProcessing || _cameras.length < 2) return;
+    if (_isProcessingAttendance || _cameras.length < 2) return;
 
     final CameraLensDirection nextDirection =
         _currentDirection == CameraLensDirection.front
@@ -252,128 +448,15 @@ class _CheckInScreenState extends State<CheckInScreen> {
     return null;
   }
 
-  Future<void> _captureAndCheck() async {
-    if (_registeredEmployees.isEmpty) {
-      _showFeedbackBanner(
-        isSuccess: false,
-        title: 'SIN EMPLEADOS REGISTRADOS',
-        subtitle: 'Registra rostros o presiona el botón de sincronizar arriba.',
-      );
-      return;
-    }
-    if (_cameraController == null || !_cameraController!.value.isInitialized) {
-      return;
-    }
-
-    _bannerTimer?.cancel();
-    setState(() {
-      _isProcessing = true;
-      _feedbackBanner = null;
-    });
-
-    final Future<String?> liveCoordsFuture = _employeeService
-        .fetchLiveCoordinates()
-        .then<String?>((String value) => value)
-        .catchError((_) => null);
-
-    try {
-      final XFile picture = await _cameraController!.takePicture();
-      final File imageFile = File(picture.path);
-
-      final embeddingResult =
-          await _faceService.extractEmbeddingFromFile(imageFile);
-
-      if (embeddingResult['success'] != true) {
-        if (!mounted) return;
-        setState(() => _isProcessing = false);
-        _showFeedbackBanner(
-          isSuccess: false,
-          title: 'NO SE DETECTÓ ROSTRO',
-          subtitle: embeddingResult['message'].toString(),
-        );
-        return;
-      }
-
-      final List<double> capturedEmbedding =
-          embeddingResult['embedding'] as List<double>;
-
-      final EmployeeModel? matchedEmployee = _findBestMatch(capturedEmbedding);
-
-      if (matchedEmployee == null) {
-        if (!mounted) return;
-        setState(() => _isProcessing = false);
-        _showFeedbackBanner(
-          isSuccess: false,
-          title: 'ROSTRO NO RECONOCIDO',
-          subtitle:
-              'Usuario no registrado en esta sucursal. Acércate e intenta de nuevo.',
-        );
-        return;
-      }
-
-      final String? preFetchedCoords = await liveCoordsFuture;
-
-      final apiResult = await _employeeService.registerAttendance(
-        userId: matchedEmployee.id,
-        isCheckIn: _isCheckIn,
-        preFetchedCoordinates: preFetchedCoords,
-      );
-
-      if (!mounted) return;
-      setState(() => _isProcessing = false);
-
-      if (apiResult['success'] == true) {
-        final bool isOffline = apiResult['offline'] == true;
-        final int syncedPrevious = (apiResult['synced_previous'] as int?) ?? 0;
-
-        if (isOffline) {
-          final int pendingTotal = (apiResult['pending_count'] as int?) ?? 1;
-          _showFeedbackBanner(
-            isSuccess: true,
-            isOffline: true,
-            title: '${matchedEmployee.idEmpleado} - ${matchedEmployee.name}',
-            subtitle:
-                '${_isCheckIn ? 'ENTRADA' : 'SALIDA'} GUARDADA OFFLINE • ${apiResult['timestamp']} ($pendingTotal en cola)',
-          );
-        } else {
-          final String extraSync = syncedPrevious > 0
-              ? ' (+$syncedPrevious pendientes sincronizadas)'
-              : '';
-          _showFeedbackBanner(
-            isSuccess: true,
-            title: '${matchedEmployee.idEmpleado} - ${matchedEmployee.name}',
-            subtitle:
-                '${_isCheckIn ? 'ENTRADA' : 'SALIDA'} REGISTRADA • ${apiResult['timestamp']}$extraSync',
-          );
-        }
-      } else {
-        _showFeedbackBanner(
-          isSuccess: false,
-          title: 'NO SE PUDO REGISTRAR CHECADA',
-          subtitle: apiResult['message'].toString(),
-        );
-      }
-
-      await _refreshPendingCount();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _isProcessing = false);
-      _showFeedbackBanner(
-        isSuccess: false,
-        title: 'ERROR INESPERADO',
-        subtitle: e.toString(),
-      );
-    }
-  }
-
   Color _getOvalBorderColor() {
-    if (_isProcessing) return Colors.white;
+    if (_isProcessingAttendance) return Colors.white;
     if (_feedbackBanner != null) {
       if (_feedbackBanner!['isOffline'] == true) return Colors.amberAccent;
       return _feedbackBanner!['isSuccess'] == true
           ? Colors.greenAccent
           : Colors.redAccent;
     }
+    if (_isFaceAligned) return Colors.greenAccent;
     return AppTheme.accentAmber;
   }
 
@@ -388,7 +471,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
                 label: 'ENTRADA',
                 icon: Icons.login_rounded,
                 isSelected: _isCheckIn,
-                onTap: _isProcessing
+                onTap: _isProcessingAttendance
                     ? null
                     : () => setState(() => _isCheckIn = true),
               ),
@@ -399,7 +482,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
                 label: 'SALIDA',
                 icon: Icons.logout_rounded,
                 isSelected: !_isCheckIn,
-                onTap: _isProcessing
+                onTap: _isProcessingAttendance
                     ? null
                     : () => setState(() => _isCheckIn = false),
               ),
@@ -484,13 +567,13 @@ class _CheckInScreenState extends State<CheckInScreen> {
 
                       return Center(
                         child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 250),
+                          duration: const Duration(milliseconds: 220),
                           width: ovalWidth,
                           height: ovalHeight,
                           decoration: BoxDecoration(
                             border: Border.all(
                               color: _getOvalBorderColor(),
-                              width: 4.0,
+                              width: _isFaceAligned ? 5.0 : 4.0,
                             ),
                             borderRadius: BorderRadius.circular(ovalHeight / 2),
                           ),
@@ -498,6 +581,37 @@ class _CheckInScreenState extends State<CheckInScreen> {
                       );
                     },
                   ),
+                  if (!_isProcessingAttendance)
+                    Positioned(
+                      bottom: 14,
+                      left: 16,
+                      right: 16,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _isFaceAligned
+                              ? Colors.green.shade800.withValues(alpha: 0.92)
+                              : AppTheme.primaryNavy.withValues(alpha: 0.88),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          _registeredEmployees.isEmpty && !_isLoadingCache
+                              ? 'Sin rostros registrados en esta sucursal'
+                              : (_isCooldownActive
+                                  ? 'Listo para el siguiente empleado...'
+                                  : _liveStatusText),
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
+                          ),
+                        ),
+                      ),
+                    ),
                   if (hasMultipleCameras)
                     Positioned(
                       top: 12,
@@ -507,7 +621,8 @@ class _CheckInScreenState extends State<CheckInScreen> {
                         borderRadius: BorderRadius.circular(30),
                         child: InkWell(
                           borderRadius: BorderRadius.circular(30),
-                          onTap: _isProcessing ? null : _toggleCamera,
+                          onTap:
+                              _isProcessingAttendance ? null : _toggleCamera,
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 14,
@@ -538,7 +653,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
                         ),
                       ),
                     ),
-                  if (_isProcessing)
+                  if (_isProcessingAttendance)
                     Container(
                       color: Colors.black45,
                       child: const Center(
@@ -550,7 +665,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
                             ),
                             SizedBox(height: 12),
                             Text(
-                              'IDENTIFICANDO ROSTRO...',
+                              'REGISTRANDO ASISTENCIA...',
                               style: TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.bold,
@@ -572,110 +687,117 @@ class _CheckInScreenState extends State<CheckInScreen> {
     );
   }
 
-  Widget _buildFeedbackAndActionButton(bool hasSuccessBanner) {
-    final bool isOfflineBanner =
-        _feedbackBanner != null && _feedbackBanner!['isOffline'] == true;
+  Widget _buildFeedbackStatus(bool hasSuccessBanner) {
+    if (_feedbackBanner != null) {
+      final bool isOfflineBanner = _feedbackBanner!['isOffline'] == true;
 
-    final Color bgColor = isOfflineBanner
-        ? Colors.amber.shade50
-        : (hasSuccessBanner ? Colors.green.shade50 : Colors.red.shade50);
-    final Color borderColor = isOfflineBanner
-        ? Colors.amber.shade700
-        : (hasSuccessBanner ? Colors.green.shade600 : Colors.red.shade600);
-    final Color titleColor = isOfflineBanner
-        ? Colors.amber.shade900
-        : (hasSuccessBanner ? Colors.green.shade900 : Colors.red.shade900);
-    final Color subColor = isOfflineBanner
-        ? Colors.amber.shade900
-        : (hasSuccessBanner ? Colors.green.shade800 : Colors.red.shade800);
-    final IconData bannerIcon = isOfflineBanner
-        ? Icons.cloud_upload_rounded
-        : (hasSuccessBanner ? Icons.check_circle_rounded : Icons.error_rounded);
+      final Color bgColor = isOfflineBanner
+          ? Colors.amber.shade50
+          : (hasSuccessBanner ? Colors.green.shade50 : Colors.red.shade50);
+      final Color borderColor = isOfflineBanner
+          ? Colors.amber.shade700
+          : (hasSuccessBanner ? Colors.green.shade600 : Colors.red.shade600);
+      final Color titleColor = isOfflineBanner
+          ? Colors.amber.shade900
+          : (hasSuccessBanner ? Colors.green.shade900 : Colors.red.shade900);
+      final Color subColor = isOfflineBanner
+          ? Colors.amber.shade900
+          : (hasSuccessBanner ? Colors.green.shade800 : Colors.red.shade800);
+      final IconData bannerIcon = isOfflineBanner
+          ? Icons.cloud_upload_rounded
+          : (hasSuccessBanner
+              ? Icons.check_circle_rounded
+              : Icons.error_rounded);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (_feedbackBanner != null) ...[
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: bgColor,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: borderColor,
-                width: 2,
-              ),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  bannerIcon,
-                  color: borderColor,
-                  size: 34,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _feedbackBanner!['title'].toString(),
-                        style: TextStyle(
-                          fontWeight: FontWeight.w900,
-                          fontSize: 15,
-                          color: titleColor,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        _feedbackBanner!['subtitle'].toString(),
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: subColor,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-        ],
-        ElevatedButton.icon(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: AppTheme.accentAmber,
-            foregroundColor: AppTheme.primaryNavy,
-            minimumSize: const Size(double.infinity, 58),
-          ),
-          onPressed: (_isProcessing || !_isCameraReady || _isLoadingCache)
-              ? null
-              : _captureAndCheck,
-          icon: _isProcessing
-              ? const SizedBox(
-                  height: 22,
-                  width: 22,
-                  child: CircularProgressIndicator(
-                    color: AppTheme.primaryNavy,
-                    strokeWidth: 2.5,
-                  ),
-                )
-              : const Icon(Icons.face_retouching_natural, size: 26),
-          label: Text(
-            _isProcessing
-                ? 'VERIFICANDO...'
-                : 'CHECAR ${_isCheckIn ? 'ENTRADA' : 'SALIDA'}',
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+      return Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: bgColor,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: borderColor,
+            width: 2,
           ),
         ),
-      ],
+        child: Row(
+          children: [
+            Icon(
+              bannerIcon,
+              color: borderColor,
+              size: 34,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _feedbackBanner!['title'].toString(),
+                    style: TextStyle(
+                      fontWeight: FontWeight.w900,
+                      fontSize: 15,
+                      color: titleColor,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    _feedbackBanner!['subtitle'].toString(),
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: subColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      decoration: BoxDecoration(
+        color: AppTheme.primaryNavy.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: AppTheme.primaryNavy.withValues(alpha: 0.15),
+        ),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Icon(
+            Icons.face_retouching_natural_rounded,
+            color: AppTheme.primaryNavy,
+            size: 22,
+          ),
+          const SizedBox(width: 10),
+          Flexible(
+            child: Text(
+              'DETECCIÓN AUTOMÁTICA DE ${_isCheckIn ? 'ENTRADA' : 'SALIDA'} ACTIVA',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w800,
+                color: AppTheme.primaryNavy,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
   @override
   void dispose() {
     _bannerTimer?.cancel();
+    _cooldownTimer?.cancel();
+    if (_cameraController != null &&
+        _cameraController!.value.isStreamingImages) {
+      _cameraController!.stopImageStream();
+    }
     _cameraController?.dispose();
     _faceService.dispose();
     super.dispose();
@@ -693,7 +815,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
         actions: [
           IconButton(
             tooltip: 'Sincronizar checadas pendientes y rostros',
-            onPressed: _isLoadingCache || _isProcessing
+            onPressed: _isLoadingCache || _isProcessingAttendance
                 ? null
                 : () => _loadEmployeesCache(forceRefresh: true),
             icon: const Icon(Icons.sync_rounded),
@@ -723,7 +845,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
                       children: [
                         _buildModeAndCacheHeader(),
                         const Spacer(),
-                        _buildFeedbackAndActionButton(hasSuccessBanner),
+                        _buildFeedbackStatus(hasSuccessBanner),
                       ],
                     ),
                   ),
@@ -743,7 +865,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
                   child: _buildCameraViewport(hasMultipleCameras),
                 ),
                 const SizedBox(height: 14),
-                _buildFeedbackAndActionButton(hasSuccessBanner),
+                _buildFeedbackStatus(hasSuccessBanner),
               ],
             ),
           );

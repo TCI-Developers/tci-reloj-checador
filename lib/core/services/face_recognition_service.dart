@@ -2,6 +2,9 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui';
+import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 import 'package:tflite_flutter/tflite_flutter.dart';
@@ -33,7 +36,7 @@ class FaceRecognitionService {
 
   static const int inputSize = 112;
   static const int embeddingSize = 192;
-  static const double threshold = 0.65;
+  static const double threshold = 0.75;
 
   Future<void> loadModel() async {
     if (_interpreter != null && _isolateInterpreter != null) return;
@@ -47,172 +50,478 @@ class FaceRecognitionService {
     );
   }
 
-  /// Si [requiredStep] se envía (pantalla de registro), valida que el ángulo
-  /// de la cabeza corresponda al paso actual antes de extraer el vector.
-  Future<EmbeddingResult> extractEmbeddingFromFile(
-    File imageFile, {
+  /// Procesa un frame en vivo de la cámara únicamente si el rostro está dentro del óvalo.
+  Future<EmbeddingResult> extractEmbeddingFromCameraImage({
+    required CameraImage cameraImage,
+    required CameraDescription cameraDescription,
+    required DeviceOrientation deviceOrientation,
     FaceRegistrationStep? requiredStep,
   }) async {
-    try {
-      await loadModel();
+    await loadModel();
 
-      final InputImage inputImage = InputImage.fromFile(imageFile);
-      final List<Face> faces = await _faceDetector.processImage(inputImage);
-
-      if (faces.isEmpty) {
-        return <String, dynamic>{
-          'success': false,
-          'message': 'No se detectó ningún rostro. Mira hacia la cámara.',
-        };
-      }
-
-      if (faces.length > 1) {
-        return <String, dynamic>{
-          'success': false,
-          'message': 'Se detectó más de un rostro. Solo debe haber una persona.',
-        };
-      }
-
-      final Face face = faces.first;
-
-      if (requiredStep != null) {
-        final String? angleError = _validateStepAngle(face, requiredStep);
-        if (angleError != null) {
-          return <String, dynamic>{
-            'success': false,
-            'message': angleError,
-          };
-        }
-      }
-
-      final int left = face.boundingBox.left.toInt();
-      final int top = face.boundingBox.top.toInt();
-      final int width = face.boundingBox.width.toInt();
-      final int height = face.boundingBox.height.toInt();
-      final String imagePath = imageFile.path;
-
-      final List<List<List<List<double>>>>? inputTensor = await Isolate.run(
-        () => _preprocessFaceFromPath(
-          imagePath: imagePath,
-          left: left,
-          top: top,
-          boxWidth: width,
-          boxHeight: height,
-          targetSize: inputSize,
-        ),
-      );
-
-      if (inputTensor == null) {
-        return <String, dynamic>{
-          'success': false,
-          'message': 'No se pudo procesar la imagen de la cámara.',
-        };
-      }
-
-      // Lista 2D explícita para que IsolateInterpreter escriba los valores de vuelta
-      final List<List<double>> output = List<List<double>>.generate(
-        1,
-        (_) => List<double>.filled(embeddingSize, 0.0),
-      );
-
-      await _isolateInterpreter!.run(inputTensor, output);
-
-      final List<double> rawEmbedding = output[0];
-      final List<double>? embedding = _l2Normalize(rawEmbedding);
-
-      if (embedding == null) {
-        return <String, dynamic>{
-          'success': false,
-          'message': 'Error interno al generar vector facial (salida vacía).',
-        };
-      }
-
+    final InputImageRotation? rotation = _getInputImageRotation(
+      cameraDescription: cameraDescription,
+      deviceOrientation: deviceOrientation,
+    );
+    if (rotation == null) {
       return <String, dynamic>{
-        'success': true,
-        'embedding': embedding,
+        'success': false,
+        'validAngle': false,
+        'message': 'Orientación de cámara no soportada.',
       };
-    } finally {
-      try {
-        if (await imageFile.exists()) {
-          await imageFile.delete();
-        }
-      } catch (_) {}
     }
+
+    final InputImage? inputImage = _buildInputImage(cameraImage, rotation);
+    if (inputImage == null) {
+      return <String, dynamic>{
+        'success': false,
+        'validAngle': false,
+        'message': 'Formato de frame no compatible.',
+      };
+    }
+
+    final List<Face> faces = await _faceDetector.processImage(inputImage);
+
+    if (faces.isEmpty) {
+      return <String, dynamic>{
+        'success': false,
+        'validAngle': false,
+        'message': 'Coloca tu rostro dentro del óvalo.',
+      };
+    }
+
+    if (faces.length > 1) {
+      return <String, dynamic>{
+        'success': false,
+        'validAngle': false,
+        'message': 'Solo debe haber una persona frente a la cámara.',
+      };
+    }
+
+    final Face face = faces.first;
+    final int rotationDegrees = _rotationToDegrees(rotation);
+    final bool isFrontCamera =
+        cameraDescription.lensDirection == CameraLensDirection.front;
+
+    // Dimensiones del frame ya rotado (coinciden con el espacio de face.boundingBox)
+    final bool isRotated = rotationDegrees == 90 || rotationDegrees == 270;
+    final double orientedWidth =
+        (isRotated ? cameraImage.height : cameraImage.width).toDouble();
+    final double orientedHeight =
+        (isRotated ? cameraImage.width : cameraImage.height).toDouble();
+
+    // 1. Verificar que el rostro esté centrado y encajado dentro del óvalo
+    final String? ovalError = _validateInsideOval(
+      face: face,
+      orientedWidth: orientedWidth,
+      orientedHeight: orientedHeight,
+    );
+    if (ovalError != null) {
+      return <String, dynamic>{
+        'success': false,
+        'validAngle': false,
+        'message': ovalError,
+      };
+    }
+
+    // 2. Verificar el ángulo de cabeza (registro multi-ángulo o postura natural de checada)
+    final String? angleError = requiredStep != null
+        ? _validateStepAngle(face, requiredStep)
+        : _validateCheckInPose(face);
+
+    if (angleError != null) {
+      return <String, dynamic>{
+        'success': false,
+        'validAngle': false,
+        'message': angleError,
+      };
+    }
+
+    final int width = face.boundingBox.width.toInt();
+    final int height = face.boundingBox.height.toInt();
+    // Si es cámara frontal, al quitar el efecto espejo la coordenada X se invierte
+    final int left = isFrontCamera
+        ? (orientedWidth - face.boundingBox.right).toInt()
+        : face.boundingBox.left.toInt();
+    final int top = face.boundingBox.top.toInt();
+
+    final int imgWidth = cameraImage.width;
+    final int imgHeight = cameraImage.height;
+    final bool isBgra = cameraImage.format.group == ImageFormatGroup.bgra8888;
+
+    final List<Uint8List> planesBytes = cameraImage.planes
+        .map((Plane p) => Uint8List.fromList(p.bytes))
+        .toList(growable: false);
+    final List<int> planesBytesPerRow = cameraImage.planes
+        .map((Plane p) => p.bytesPerRow)
+        .toList(growable: false);
+    final List<int?> planesBytesPerPixel = cameraImage.planes
+        .map((Plane p) => p.bytesPerPixel)
+        .toList(growable: false);
+
+    final List<List<List<List<double>>>>? inputTensor = await Isolate.run(
+      () => _preprocessCameraFrame(
+        planesBytes: planesBytes,
+        planesBytesPerRow: planesBytesPerRow,
+        planesBytesPerPixel: planesBytesPerPixel,
+        imgWidth: imgWidth,
+        imgHeight: imgHeight,
+        isBgra: isBgra,
+        isFrontCamera: isFrontCamera,
+        rotationDegrees: rotationDegrees,
+        left: left,
+        top: top,
+        boxWidth: width,
+        boxHeight: height,
+        targetSize: inputSize,
+      ),
+    );
+
+    if (inputTensor == null) {
+      return <String, dynamic>{
+        'success': false,
+        'validAngle': false,
+        'message': 'No se pudo procesar el cuadro de video.',
+      };
+    }
+
+    final List<List<double>> output = List<List<double>>.generate(
+      1,
+      (_) => List<double>.filled(embeddingSize, 0.0),
+    );
+
+    await _isolateInterpreter!.run(inputTensor, output);
+
+    final List<double>? embedding = _l2Normalize(output[0]);
+    if (embedding == null) {
+      return <String, dynamic>{
+        'success': false,
+        'validAngle': false,
+        'message': 'Error al generar vector facial.',
+      };
+    }
+
+    return <String, dynamic>{
+      'success': true,
+      'validAngle': true,
+      'embedding': embedding,
+    };
+  }
+
+  /// Verifica que el rostro esté centrado dentro del óvalo y con la distancia correcta.
+  String? _validateInsideOval({
+    required Face face,
+    required double orientedWidth,
+    required double orientedHeight,
+  }) {
+    final Rect box = face.boundingBox;
+
+    final double normCenterX = box.center.dx / orientedWidth;
+    final double normCenterY = box.center.dy / orientedHeight;
+    final double normWidth = box.width / orientedWidth;
+    final double normHeight = box.height / orientedHeight;
+
+    if ((normCenterX - 0.5).abs() > 0.16 || (normCenterY - 0.5).abs() > 0.18) {
+      return 'Centra tu rostro dentro del óvalo.';
+    }
+
+    if (normWidth < 0.16 || normHeight < 0.14) {
+      return 'Acércate un poco más a la cámara.';
+    }
+
+    if (normWidth > 0.72 || normHeight > 0.80) {
+      return 'Aléjate un poco para encajar en el óvalo.';
+    }
+
+    return null;
+  }
+
+  /// Validación permisiva para checada automática (tolera diferencias de altura)
+  String? _validateCheckInPose(Face face) {
+    final double pitch = face.headEulerAngleX ?? 0.0;
+    final double yaw = face.headEulerAngleY ?? 0.0;
+    final double roll = face.headEulerAngleZ ?? 0.0;
+
+    if (roll.abs() > 20.0) {
+      return 'Endereza un poco la cabeza.';
+    }
+    if (pitch.abs() > 26.0 || yaw.abs() > 26.0) {
+      return 'Mira hacia la cámara.';
+    }
+    return null;
   }
 
   String? _validateStepAngle(Face face, FaceRegistrationStep step) {
-    final double pitch = face.headEulerAngleX ?? 0.0; // + arriba, - abajo
-    final double yaw = face.headEulerAngleY ?? 0.0; // giro horizontal
-    final double roll = face.headEulerAngleZ ?? 0.0; // inclinación lateral
+    final double pitch = face.headEulerAngleX ?? 0.0;
+    final double yaw = face.headEulerAngleY ?? 0.0;
+    final double roll = face.headEulerAngleZ ?? 0.0;
 
-    if (roll.abs() > 15.0) {
+    if (roll.abs() > 18.0) {
       return 'Mantén la cabeza derecha sin ladearla.';
     }
 
     switch (step) {
       case FaceRegistrationStep.centro:
-        if (pitch.abs() > 9.0 || yaw.abs() > 9.0) {
+        if (pitch.abs() > 10.0 || yaw.abs() > 10.0) {
           return 'Mira directamente al centro de la cámara.';
         }
         return null;
 
       case FaceRegistrationStep.arriba:
-        if (pitch < 9.0) {
-          return 'Levanta un poco más la barbilla hacia arriba.';
+        if (pitch < 8.0) {
+          return 'Levanta un poco más la mirada hacia arriba.';
         }
-        if (pitch > 26.0 || yaw.abs() > 12.0) {
+        if (pitch > 28.0 || yaw.abs() > 14.0) {
           return 'No subas tanto la cabeza y mantén la vista al centro.';
         }
         return null;
 
       case FaceRegistrationStep.abajo:
-        if (pitch > -9.0) {
+        if (pitch > -8.0) {
           return 'Baja un poco más la mirada hacia abajo.';
         }
-        if (pitch < -26.0 || yaw.abs() > 12.0) {
+        if (pitch < -28.0 || yaw.abs() > 14.0) {
           return 'No bajes tanto la cabeza y mantén la vista al centro.';
         }
         return null;
 
       case FaceRegistrationStep.izquierda:
-        if (yaw < 10.0) {
+        if (yaw < 9.0) {
           return 'Gira un poco más tu rostro hacia la izquierda.';
         }
-        if (yaw > 28.0 || pitch.abs() > 12.0) {
+        if (yaw > 28.0 || pitch.abs() > 14.0) {
           return 'Gira solo levemente a la izquierda sin subir ni bajar.';
         }
         return null;
 
       case FaceRegistrationStep.derecha:
-        if (yaw > -10.0) {
+        if (yaw > -9.0) {
           return 'Gira un poco más tu rostro hacia la derecha.';
         }
-        if (yaw < -28.0 || pitch.abs() > 12.0) {
+        if (yaw < -28.0 || pitch.abs() > 14.0) {
           return 'Gira solo levemente a la derecha sin subir ni bajar.';
         }
         return null;
     }
   }
 
-  static List<List<List<List<double>>>>? _preprocessFaceFromPath({
-    required String imagePath,
+  InputImageRotation? _getInputImageRotation({
+    required CameraDescription cameraDescription,
+    required DeviceOrientation deviceOrientation,
+  }) {
+    final int sensorOrientation = cameraDescription.sensorOrientation;
+    if (Platform.isIOS) {
+      return InputImageRotationValue.fromRawValue(sensorOrientation);
+    }
+
+    const Map<DeviceOrientation, int> orientations = <DeviceOrientation, int>{
+      DeviceOrientation.portraitUp: 0,
+      DeviceOrientation.landscapeLeft: 90,
+      DeviceOrientation.portraitDown: 180,
+      DeviceOrientation.landscapeRight: 270,
+    };
+
+    final int? rotationCompensation = orientations[deviceOrientation];
+    if (rotationCompensation == null) return null;
+
+    int finalRotation;
+    if (cameraDescription.lensDirection == CameraLensDirection.front) {
+      finalRotation = (sensorOrientation + rotationCompensation) % 360;
+    } else {
+      finalRotation = (sensorOrientation - rotationCompensation + 360) % 360;
+    }
+    return InputImageRotationValue.fromRawValue(finalRotation);
+  }
+
+  int _rotationToDegrees(InputImageRotation rotation) {
+    switch (rotation) {
+      case InputImageRotation.rotation90deg:
+        return 90;
+      case InputImageRotation.rotation180deg:
+        return 180;
+      case InputImageRotation.rotation270deg:
+        return 270;
+      case InputImageRotation.rotation0deg:
+        return 0;
+    }
+  }
+
+  InputImage? _buildInputImage(
+    CameraImage image,
+    InputImageRotation rotation,
+  ) {
+    final InputImageFormat? format =
+        InputImageFormatValue.fromRawValue(image.format.raw as int);
+    if (format == null) return null;
+
+    if (Platform.isAndroid &&
+        format != InputImageFormat.nv21 &&
+        format != InputImageFormat.yuv_420_888) {
+      return null;
+    }
+    if (Platform.isIOS && format != InputImageFormat.bgra8888) {
+      return null;
+    }
+
+    final Uint8List bytes;
+    final InputImageFormat targetFormat;
+    final int bytesPerRow;
+
+    if (Platform.isAndroid && image.planes.length >= 3) {
+      bytes = _yuv420ToNv21(image);
+      targetFormat = InputImageFormat.nv21;
+      bytesPerRow = image.width;
+    } else {
+      if (image.planes.isEmpty) return null;
+      bytes = image.planes.first.bytes;
+      targetFormat = format;
+      bytesPerRow = image.planes.first.bytesPerRow;
+    }
+
+    return InputImage.fromBytes(
+      bytes: bytes,
+      metadata: InputImageMetadata(
+        size: Size(image.width.toDouble(), image.height.toDouble()),
+        rotation: rotation,
+        format: targetFormat,
+        bytesPerRow: bytesPerRow,
+      ),
+    );
+  }
+
+  static Uint8List _yuv420ToNv21(CameraImage image) {
+    final int width = image.width;
+    final int height = image.height;
+    final Plane yPlane = image.planes[0];
+    final Plane uPlane = image.planes[1];
+    final Plane vPlane = image.planes[2];
+
+    final Uint8List nv21 = Uint8List(width * height + (width * height ~/ 2));
+    int pos = 0;
+
+    for (int row = 0; row < height; row++) {
+      final int yRowStart = row * yPlane.bytesPerRow;
+      nv21.setRange(pos, pos + width, yPlane.bytes, yRowStart);
+      pos += width;
+    }
+
+    final int uvHeight = height ~/ 2;
+    final int uvWidth = width ~/ 2;
+    final int uPixelStride = uPlane.bytesPerPixel ?? 1;
+    final int vPixelStride = vPlane.bytesPerPixel ?? 1;
+
+    for (int row = 0; row < uvHeight; row++) {
+      final int uRowStart = row * uPlane.bytesPerRow;
+      final int vRowStart = row * vPlane.bytesPerRow;
+      for (int col = 0; col < uvWidth; col++) {
+        nv21[pos++] = vPlane.bytes[vRowStart + col * vPixelStride];
+        nv21[pos++] = uPlane.bytes[uRowStart + col * uPixelStride];
+      }
+    }
+
+    return nv21;
+  }
+
+  static List<List<List<List<double>>>>? _preprocessCameraFrame({
+    required List<Uint8List> planesBytes,
+    required List<int> planesBytesPerRow,
+    required List<int?> planesBytesPerPixel,
+    required int imgWidth,
+    required int imgHeight,
+    required bool isBgra,
+    required bool isFrontCamera,
+    required int rotationDegrees,
     required int left,
     required int top,
     required int boxWidth,
     required int boxHeight,
     required int targetSize,
   }) {
-    final File file = File(imagePath);
-    if (!file.existsSync()) return null;
+    img.Image? decoded;
 
-    final Uint8List bytes = file.readAsBytesSync();
-    final img.Image? originalImage = img.decodeImage(bytes);
-    if (originalImage == null) return null;
+    if (isBgra && planesBytes.isNotEmpty) {
+      decoded = img.Image.fromBytes(
+        width: imgWidth,
+        height: imgHeight,
+        bytes: planesBytes[0].buffer,
+        rowStride: planesBytesPerRow[0],
+        numChannels: 4,
+        order: img.ChannelOrder.bgra,
+      );
+    } else if (planesBytes.length >= 3) {
+      decoded = _decodeYuv420ToImage(
+        yBytes: planesBytes[0],
+        uBytes: planesBytes[1],
+        vBytes: planesBytes[2],
+        yRowStride: planesBytesPerRow[0],
+        uvRowStride: planesBytesPerRow[1],
+        uvPixelStride: planesBytesPerPixel[1] ?? 1,
+        width: imgWidth,
+        height: imgHeight,
+      );
+    }
 
-    final img.Image orientedImage = img.bakeOrientation(originalImage);
+    if (decoded == null) return null;
 
-    // Recorte cuadrado 1:1 basado en el lado mayor + 15% de margen
-    // Evita deformaciones verticales al mirar desde arriba o abajo
+    img.Image orientedImage = rotationDegrees != 0
+        ? img.copyRotate(decoded, angle: rotationDegrees)
+        : decoded;
+
+    // Normaliza orientación real entre cámara frontal (espejo) y trasera
+    if (isFrontCamera) {
+      orientedImage = img.flipHorizontal(orientedImage);
+    }
+
+    return _cropSquareAndNormalize(
+      orientedImage: orientedImage,
+      left: left,
+      top: top,
+      boxWidth: boxWidth,
+      boxHeight: boxHeight,
+      targetSize: targetSize,
+    );
+  }
+
+  static img.Image _decodeYuv420ToImage({
+    required Uint8List yBytes,
+    required Uint8List uBytes,
+    required Uint8List vBytes,
+    required int yRowStride,
+    required int uvRowStride,
+    required int uvPixelStride,
+    required int width,
+    required int height,
+  }) {
+    final img.Image image = img.Image(width: width, height: height);
+
+    for (int y = 0; y < height; y++) {
+      final int yRow = y * yRowStride;
+      final int uvRow = (y >> 1) * uvRowStride;
+      for (int x = 0; x < width; x++) {
+        final int uvIndex = uvRow + (x >> 1) * uvPixelStride;
+        final int yp = yBytes[yRow + x];
+        final int up = uBytes[uvIndex] - 128;
+        final int vp = vBytes[uvIndex] - 128;
+
+        int r = (yp + ((1436 * vp) >> 10)).clamp(0, 255);
+        int g = (yp - ((352 * up + 731 * vp) >> 10)).clamp(0, 255);
+        int b = (yp + ((1814 * up) >> 10)).clamp(0, 255);
+
+        image.setPixelRgb(x, y, r, g, b);
+      }
+    }
+
+    return image;
+  }
+
+  static List<List<List<List<double>>>>? _cropSquareAndNormalize({
+    required img.Image orientedImage,
+    required int left,
+    required int top,
+    required int boxWidth,
+    required int boxHeight,
+    required int targetSize,
+  }) {
     final double centerX = left + (boxWidth / 2.0);
     final double centerY = top + (boxHeight / 2.0);
     final int squareSide = (max(boxWidth, boxHeight) * 1.15).round();
@@ -289,8 +598,6 @@ class FaceRecognitionService {
     return sqrt(sum);
   }
 
-  /// Compara el rostro actual contra todos los ángulos registrados del empleado
-  /// y retorna la menor distancia encontrada.
   double calculateMinDistance(
     List<double> currentEmb,
     List<List<double>> registeredEmbeddings,
