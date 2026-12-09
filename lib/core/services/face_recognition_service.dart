@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui';
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
@@ -29,24 +30,28 @@ class FaceRecognitionService {
   final FaceDetector _faceDetector = FaceDetector(
     options: FaceDetectorOptions(
       performanceMode: FaceDetectorMode.accurate,
-      enableLandmarks: false,
+      enableLandmarks: true,
       enableClassification: false,
     ),
   );
 
   static const int inputSize = 112;
-  static const int embeddingSize = 192;
-  static const double threshold = 0.75;
+  static const int embeddingSize = 512;
+  static const double threshold = 1.00;
 
   Future<void> loadModel() async {
     if (_interpreter != null && _isolateInterpreter != null) return;
     final InterpreterOptions options = InterpreterOptions()..threads = 4;
     _interpreter = await Interpreter.fromAsset(
-      'assets/models/mobilefacenet.tflite',
+      'assets/models/arcface_512.tflite',
       options: options,
     );
     _isolateInterpreter = await IsolateInterpreter.create(
       address: _interpreter!.address,
+    );
+
+    debugPrint(
+      '[TimeGate] ArcFace cargado | Input: ${_interpreter!.getInputTensor(0).shape} | Output: ${_interpreter!.getOutputTensor(0).shape}',
     );
   }
 
@@ -100,17 +105,13 @@ class FaceRecognitionService {
 
     final Face face = faces.first;
     final int rotationDegrees = _rotationToDegrees(rotation);
-    final bool isFrontCamera =
-        cameraDescription.lensDirection == CameraLensDirection.front;
 
-    // Dimensiones del frame ya rotado (coinciden con el espacio de face.boundingBox)
     final bool isRotated = rotationDegrees == 90 || rotationDegrees == 270;
     final double orientedWidth =
         (isRotated ? cameraImage.height : cameraImage.width).toDouble();
     final double orientedHeight =
         (isRotated ? cameraImage.width : cameraImage.height).toDouble();
 
-    // 1. Verificar que el rostro esté centrado y encajado dentro del óvalo
     final String? ovalError = _validateInsideOval(
       face: face,
       orientedWidth: orientedWidth,
@@ -124,7 +125,6 @@ class FaceRecognitionService {
       };
     }
 
-    // 2. Verificar el ángulo de cabeza (registro multi-ángulo o postura natural de checada)
     final String? angleError = requiredStep != null
         ? _validateStepAngle(face, requiredStep)
         : _validateCheckInPose(face);
@@ -137,13 +137,7 @@ class FaceRecognitionService {
       };
     }
 
-    final int width = face.boundingBox.width.toInt();
-    final int height = face.boundingBox.height.toInt();
-    // Si es cámara frontal, al quitar el efecto espejo la coordenada X se invierte
-    final int left = isFrontCamera
-        ? (orientedWidth - face.boundingBox.right).toInt()
-        : face.boundingBox.left.toInt();
-    final int top = face.boundingBox.top.toInt();
+    final Rect cropRect = _computeAlignedCropRect(face);
 
     final int imgWidth = cameraImage.width;
     final int imgHeight = cameraImage.height;
@@ -167,12 +161,11 @@ class FaceRecognitionService {
         imgWidth: imgWidth,
         imgHeight: imgHeight,
         isBgra: isBgra,
-        isFrontCamera: isFrontCamera,
         rotationDegrees: rotationDegrees,
-        left: left,
-        top: top,
-        boxWidth: width,
-        boxHeight: height,
+        left: cropRect.left.toInt(),
+        top: cropRect.top.toInt(),
+        boxWidth: cropRect.width.toInt(),
+        boxHeight: cropRect.height.toInt(),
         targetSize: inputSize,
       ),
     );
@@ -208,7 +201,43 @@ class FaceRecognitionService {
     };
   }
 
-  /// Verifica que el rostro esté centrado dentro del óvalo y con la distancia correcta.
+  Rect _computeAlignedCropRect(Face face) {
+    final FaceLandmark? leftEye = face.landmarks[FaceLandmarkType.leftEye];
+    final FaceLandmark? rightEye = face.landmarks[FaceLandmarkType.rightEye];
+
+    if (leftEye != null && rightEye != null) {
+      final double eyeCenterX =
+          (leftEye.position.x + rightEye.position.x) / 2.0;
+      final double eyeCenterY =
+          (leftEye.position.y + rightEye.position.y) / 2.0;
+
+      final double dx =
+          (rightEye.position.x - leftEye.position.x).toDouble();
+      final double dy =
+          (rightEye.position.y - leftEye.position.y).toDouble();
+      final double eyeDistance = sqrt(dx * dx + dy * dy);
+
+      if (eyeDistance > 15.0) {
+        final double side = eyeDistance * 2.75;
+        final double faceCenterY = eyeCenterY + (eyeDistance * 0.32);
+
+        return Rect.fromCenter(
+          center: Offset(eyeCenterX, faceCenterY),
+          width: side,
+          height: side,
+        );
+      }
+    }
+
+    final Rect box = face.boundingBox;
+    final double side = max(box.width, box.height) * 1.15;
+    return Rect.fromCenter(
+      center: box.center,
+      width: side,
+      height: side,
+    );
+  }
+
   String? _validateInsideOval({
     required Face face,
     required double orientedWidth,
@@ -236,7 +265,6 @@ class FaceRecognitionService {
     return null;
   }
 
-  /// Validación permisiva para checada automática (tolera diferencias de altura)
   String? _validateCheckInPose(Face face) {
     final double pitch = face.headEulerAngleX ?? 0.0;
     final double yaw = face.headEulerAngleY ?? 0.0;
@@ -429,7 +457,6 @@ class FaceRecognitionService {
     required int imgWidth,
     required int imgHeight,
     required bool isBgra,
-    required bool isFrontCamera,
     required int rotationDegrees,
     required int left,
     required int top,
@@ -463,14 +490,9 @@ class FaceRecognitionService {
 
     if (decoded == null) return null;
 
-    img.Image orientedImage = rotationDegrees != 0
+    final img.Image orientedImage = rotationDegrees != 0
         ? img.copyRotate(decoded, angle: rotationDegrees)
         : decoded;
-
-    // Normaliza orientación real entre cámara frontal (espejo) y trasera
-    if (isFrontCamera) {
-      orientedImage = img.flipHorizontal(orientedImage);
-    }
 
     return _cropSquareAndNormalize(
       orientedImage: orientedImage,
@@ -522,15 +544,10 @@ class FaceRecognitionService {
     required int boxHeight,
     required int targetSize,
   }) {
-    final double centerX = left + (boxWidth / 2.0);
-    final double centerY = top + (boxHeight / 2.0);
-    final int squareSide = (max(boxWidth, boxHeight) * 1.15).round();
-    final int halfSide = (squareSide / 2.0).round();
-
-    final int x = max(0, (centerX - halfSide).round());
-    final int y = max(0, (centerY - halfSide).round());
-    final int w = min(orientedImage.width - x, squareSide);
-    final int h = min(orientedImage.height - y, squareSide);
+    final int x = max(0, left);
+    final int y = max(0, top);
+    final int w = min(orientedImage.width - x, boxWidth);
+    final int h = min(orientedImage.height - y, boxHeight);
 
     if (w <= 0 || h <= 0) return null;
 
@@ -557,9 +574,9 @@ class FaceRecognitionService {
           (int px) {
             final img.Pixel pixel = resizedFace.getPixel(px, py);
             return <double>[
-              (pixel.r - 127.5) / 128.0,
-              (pixel.g - 127.5) / 128.0,
-              (pixel.b - 127.5) / 128.0,
+              (pixel.r - 127.5) / 127.5,
+              (pixel.g - 127.5) / 127.5,
+              (pixel.b - 127.5) / 127.5,
             ];
           },
           growable: false,

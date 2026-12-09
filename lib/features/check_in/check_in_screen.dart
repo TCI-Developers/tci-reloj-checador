@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../core/models/employee_model.dart';
 import '../../core/services/employee_service.dart';
 import '../../core/services/face_recognition_service.dart';
+import '../../core/services/time_security_service.dart';
 import '../../core/theme/app_theme.dart';
 
 class CheckInScreen extends StatefulWidget {
@@ -15,7 +16,8 @@ class CheckInScreen extends StatefulWidget {
   State<CheckInScreen> createState() => _CheckInScreenState();
 }
 
-class _CheckInScreenState extends State<CheckInScreen> {
+class _CheckInScreenState extends State<CheckInScreen>
+    with WidgetsBindingObserver {
   final EmployeeService _employeeService = EmployeeService();
   final FaceRecognitionService _faceService = FaceRecognitionService();
 
@@ -29,6 +31,8 @@ class _CheckInScreenState extends State<CheckInScreen> {
   bool _isProcessingFrame = false;
   bool _isCooldownActive = false;
   bool _isCheckIn = true; // true = ENTRADA (check_in), false = SALIDA (check_out)
+  bool _isTimeValid = false;
+  bool _isTimeDialogOpen = false;
 
   int _pendingChecksCount = 0;
   List<EmployeeModel> _registeredEmployees = <EmployeeModel>[];
@@ -48,8 +52,98 @@ class _CheckInScreenState extends State<CheckInScreen> {
   @override
   void initState() {
     super.initState();
-    _initCamera();
-    _initDataAndSync();
+    WidgetsBinding.instance.addObserver(this);
+    _initScreenWithTimeGuard();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _recheckTimeOnResume();
+    }
+  }
+
+  Future<void> _initScreenWithTimeGuard() async {
+    await _initDataAndSync();
+    final bool valid = await _ensureValidDeviceClock();
+    if (!mounted || !valid) return;
+    await _initCamera();
+  }
+
+  Future<void> _recheckTimeOnResume() async {
+    final bool valid = await _ensureValidDeviceClock();
+    if (!mounted) return;
+    if (valid && !_isCameraReady) {
+      await _initCamera();
+    }
+  }
+
+  Future<bool> _ensureValidDeviceClock() async {
+    final TimeValidationResult timeCheck =
+        await TimeSecurityService.validateDeviceClock();
+
+    if (!mounted) return false;
+
+    if (!timeCheck.isValid) {
+      setState(() {
+        _isTimeValid = false;
+        _liveStatusText = 'Reloj del dispositivo no verificado';
+      });
+      await _stopLiveStream();
+      await _showInvalidTimeDialog(
+        timeCheck.errorMessage ??
+            'Activa la "Fecha y hora automáticas" en Ajustes para poder checar.',
+      );
+      return false;
+    }
+
+    if (!_isTimeValid) {
+      setState(() {
+        _isTimeValid = true;
+        _liveStatusText = 'Coloca tu rostro dentro del óvalo';
+      });
+    }
+    return true;
+  }
+
+  Future<void> _showInvalidTimeDialog(String message) async {
+    if (_isTimeDialogOpen || !mounted) return;
+    _isTimeDialogOpen = true;
+
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (BuildContext ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.access_time_filled_rounded, color: Colors.red),
+              SizedBox(width: 8),
+              Expanded(child: Text('Hora manual detectada')),
+            ],
+          ),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _recheckTimeOnResume();
+              },
+              child: const Text('Ya la activé'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                TimeSecurityService.openDateSettings();
+              },
+              child: const Text('Ir a Ajustes'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _isTimeDialogOpen = false;
+    }
   }
 
   Future<void> _initDataAndSync() async {
@@ -149,6 +243,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
 
     await _cameraController!.startImageStream((CameraImage frame) async {
       if (!mounted ||
+          !_isTimeValid ||
           _isProcessingFrame ||
           _isProcessingAttendance ||
           _isCooldownActive ||
@@ -220,6 +315,9 @@ class _CheckInScreenState extends State<CheckInScreen> {
   }
 
   Future<void> _processMatchedFace(List<double> capturedEmbedding) async {
+    final bool clockOk = await _ensureValidDeviceClock();
+    if (!clockOk || !mounted) return;
+
     final EmployeeModel? matchedEmployee = _findBestMatch(capturedEmbedding);
 
     if (matchedEmployee == null) {
@@ -261,6 +359,12 @@ class _CheckInScreenState extends State<CheckInScreen> {
 
       if (!mounted) return;
       setState(() => _isProcessingAttendance = false);
+
+      if (apiResult['time_invalid'] == true) {
+        setState(() => _isTimeValid = false);
+        await _showInvalidTimeDialog(apiResult['message'].toString());
+        return;
+      }
 
       if (apiResult['success'] == true) {
         await HapticFeedback.mediumImpact();
@@ -552,137 +656,181 @@ class _CheckInScreenState extends State<CheckInScreen> {
       borderRadius: BorderRadius.circular(20),
       child: Container(
         color: AppTheme.primaryNavy,
-        child: _isCameraReady && _cameraController != null
-            ? Stack(
-                fit: StackFit.expand,
-                children: [
-                  CameraPreview(_cameraController!),
-                  LayoutBuilder(
-                    builder:
-                        (BuildContext context, BoxConstraints constraints) {
-                      final double ovalWidth =
-                          (constraints.maxWidth * 0.55).clamp(150.0, 280.0);
-                      final double ovalHeight =
-                          (constraints.maxHeight * 0.72).clamp(190.0, 360.0);
-
-                      return Center(
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 220),
-                          width: ovalWidth,
-                          height: ovalHeight,
-                          decoration: BoxDecoration(
-                            border: Border.all(
-                              color: _getOvalBorderColor(),
-                              width: _isFaceAligned ? 5.0 : 4.0,
-                            ),
-                            borderRadius: BorderRadius.circular(ovalHeight / 2),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                  if (!_isProcessingAttendance)
-                    Positioned(
-                      bottom: 14,
-                      left: 16,
-                      right: 16,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _isFaceAligned
-                              ? Colors.green.shade800.withValues(alpha: 0.92)
-                              : AppTheme.primaryNavy.withValues(alpha: 0.88),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Text(
-                          _registeredEmployees.isEmpty && !_isLoadingCache
-                              ? 'Sin rostros registrados en esta sucursal'
-                              : (_isCooldownActive
-                                  ? 'Listo para el siguiente empleado...'
-                                  : _liveStatusText),
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
-                          ),
+        child: !_isTimeValid
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24.0),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.access_time_filled_rounded,
+                        color: AppTheme.accentAmber,
+                        size: 52,
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'RELOJ NO VERIFICADO',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 16,
                         ),
                       ),
-                    ),
-                  if (hasMultipleCameras)
-                    Positioned(
-                      top: 12,
-                      right: 12,
-                      child: Material(
-                        color: AppTheme.primaryNavy.withValues(alpha: 0.85),
-                        borderRadius: BorderRadius.circular(30),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(30),
-                          onTap:
-                              _isProcessingAttendance ? null : _toggleCamera,
-                          child: Padding(
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Activa la fecha y hora automáticas en Ajustes para habilitar la cámara.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 13,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      ElevatedButton.icon(
+                        onPressed: () => TimeSecurityService.openDateSettings(),
+                        icon: const Icon(Icons.settings_rounded),
+                        label: const Text('Abrir Ajustes'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            : (_isCameraReady && _cameraController != null
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      CameraPreview(_cameraController!),
+                      LayoutBuilder(
+                        builder:
+                            (BuildContext context, BoxConstraints constraints) {
+                          final double ovalWidth =
+                              (constraints.maxWidth * 0.55).clamp(150.0, 280.0);
+                          final double ovalHeight =
+                              (constraints.maxHeight * 0.72)
+                                  .clamp(190.0, 360.0);
+
+                          return Center(
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 220),
+                              width: ovalWidth,
+                              height: ovalHeight,
+                              decoration: BoxDecoration(
+                                border: Border.all(
+                                  color: _getOvalBorderColor(),
+                                  width: _isFaceAligned ? 5.0 : 4.0,
+                                ),
+                                borderRadius:
+                                    BorderRadius.circular(ovalHeight / 2),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      if (!_isProcessingAttendance)
+                        Positioned(
+                          bottom: 14,
+                          left: 16,
+                          right: 16,
+                          child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 14,
-                              vertical: 8,
+                              vertical: 10,
                             ),
-                            child: Row(
+                            decoration: BoxDecoration(
+                              color: _isFaceAligned
+                                  ? Colors.green.shade800.withValues(alpha: 0.92)
+                                  : AppTheme.primaryNavy.withValues(alpha: 0.88),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              _registeredEmployees.isEmpty && !_isLoadingCache
+                                  ? 'Sin rostros registrados en esta sucursal'
+                                  : (_isCooldownActive
+                                      ? 'Listo para el siguiente empleado...'
+                                      : _liveStatusText),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (hasMultipleCameras)
+                        Positioned(
+                          top: 12,
+                          right: 12,
+                          child: Material(
+                            color: AppTheme.primaryNavy.withValues(alpha: 0.85),
+                            borderRadius: BorderRadius.circular(30),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(30),
+                              onTap: _isProcessingAttendance
+                                  ? null
+                                  : _toggleCamera,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(
+                                      Icons.cameraswitch_rounded,
+                                      color: AppTheme.accentAmber,
+                                      size: 20,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      _currentDirection ==
+                                              CameraLensDirection.front
+                                          ? 'Frontal'
+                                          : 'Trasera',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (_isProcessingAttendance)
+                        Container(
+                          color: Colors.black45,
+                          child: const Center(
+                            child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(
-                                  Icons.cameraswitch_rounded,
+                                CircularProgressIndicator(
                                   color: AppTheme.accentAmber,
-                                  size: 20,
                                 ),
-                                const SizedBox(width: 6),
+                                SizedBox(height: 12),
                                 Text(
-                                  _currentDirection == CameraLensDirection.front
-                                      ? 'Frontal'
-                                      : 'Trasera',
-                                  style: const TextStyle(
+                                  'REGISTRANDO ASISTENCIA...',
+                                  style: TextStyle(
                                     color: Colors.white,
-                                    fontSize: 12,
                                     fontWeight: FontWeight.bold,
+                                    letterSpacing: 1.1,
                                   ),
                                 ),
                               ],
                             ),
                           ),
                         ),
-                      ),
+                    ],
+                  )
+                : const Center(
+                    child: CircularProgressIndicator(
+                      color: AppTheme.accentAmber,
                     ),
-                  if (_isProcessingAttendance)
-                    Container(
-                      color: Colors.black45,
-                      child: const Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            CircularProgressIndicator(
-                              color: AppTheme.accentAmber,
-                            ),
-                            SizedBox(height: 12),
-                            Text(
-                              'REGISTRANDO ASISTENCIA...',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.bold,
-                                letterSpacing: 1.1,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                ],
-              )
-            : const Center(
-                child: CircularProgressIndicator(
-                  color: AppTheme.accentAmber,
-                ),
-              ),
+                  )),
       ),
     );
   }
@@ -792,6 +940,7 @@ class _CheckInScreenState extends State<CheckInScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _bannerTimer?.cancel();
     _cooldownTimer?.cancel();
     if (_cameraController != null &&
@@ -817,7 +966,10 @@ class _CheckInScreenState extends State<CheckInScreen> {
             tooltip: 'Sincronizar checadas pendientes y rostros',
             onPressed: _isLoadingCache || _isProcessingAttendance
                 ? null
-                : () => _loadEmployeesCache(forceRefresh: true),
+                : () async {
+                    await _loadEmployeesCache(forceRefresh: true);
+                    await _recheckTimeOnResume();
+                  },
             icon: const Icon(Icons.sync_rounded),
           ),
         ],

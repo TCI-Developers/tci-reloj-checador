@@ -9,12 +9,23 @@ import '../models/employee_model.dart';
 import '../models/session_model.dart';
 import 'auth_service.dart';
 import 'session_guard.dart';
+import 'time_security_service.dart';
 
 typedef ApiResult = Map<String, dynamic>;
 typedef HeadersMap = Map<String, String>;
 
 class EmployeeService {
   final AuthService _authService = AuthService();
+
+  Future<void> _syncServerAnchorFromResponse(http.Response response) async {
+    try {
+      final String? httpDate = response.headers['date'];
+      if (httpDate != null && httpDate.isNotEmpty) {
+        final DateTime serverUtc = HttpDate.parse(httpDate);
+        await TimeSecurityService.anchorServerTime(serverUtc);
+      }
+    } catch (_) {}
+  }
 
   Future<HeadersMap> _getHeaders() async {
     final String? token = await _authService.getToken();
@@ -169,6 +180,8 @@ class EmployeeService {
               body: jsonEncode(item),
             )
             .timeout(const Duration(seconds: 12));
+
+        await _syncServerAnchorFromResponse(response);
 
         if (response.statusCode == 401) {
           await _writePendingQueue(session.idSucursal, remainingQueue);
@@ -344,6 +357,8 @@ class EmployeeService {
           )
           .timeout(const Duration(seconds: 12));
 
+      await _syncServerAnchorFromResponse(response);
+
       if (response.statusCode == 401) {
         await SessionGuard.forceLogout();
         return <String, dynamic>{
@@ -414,6 +429,8 @@ class EmployeeService {
             }),
           )
           .timeout(const Duration(seconds: 15));
+
+      await _syncServerAnchorFromResponse(response);
 
       if (response.statusCode == 401) {
         await SessionGuard.forceLogout();
@@ -501,8 +518,7 @@ class EmployeeService {
         ),
       ).timeout(const Duration(milliseconds: 1200));
 
-      return '${position.latitude.toStringAsFixed(6)},'
-          '${position.longitude.toStringAsFixed(6)}';
+      return '${position.latitude.toStringAsFixed(6)},' '${position.longitude.toStringAsFixed(6)}';
     } catch (_) {
       try {
         final Position? lastPosition =
@@ -512,8 +528,7 @@ class EmployeeService {
         );
 
         if (lastPosition != null) {
-          return '${lastPosition.latitude.toStringAsFixed(6)},'
-              '${lastPosition.longitude.toStringAsFixed(6)}';
+          return '${lastPosition.latitude.toStringAsFixed(6)},' '${lastPosition.longitude.toStringAsFixed(6)}';
         }
       } catch (_) {}
 
@@ -546,6 +561,17 @@ class EmployeeService {
     required bool isCheckIn,
     String? preFetchedCoordinates,
   }) async {
+    final TimeValidationResult timeCheck =
+        await TimeSecurityService.validateDeviceClock();
+    if (!timeCheck.isValid) {
+      return <String, dynamic>{
+        'success': false,
+        'time_invalid': true,
+        'message': timeCheck.errorMessage ??
+            'La hora del dispositivo no es válida. Activa la fecha y hora automáticas.',
+      };
+    }
+
     final SessionModel? session = await _authService.getSavedSession();
     if (session == null) {
       await SessionGuard.forceLogout();
@@ -565,8 +591,9 @@ class EmployeeService {
       };
     }
 
+    final DateTime verifiedNow = timeCheck.verifiedDateTime ?? DateTime.now();
     final String nowFormatted =
-        DateFormat('yyyy-MM-dd HH:mm:ss').format(DateTime.now());
+        DateFormat('yyyy-MM-dd HH:mm:ss').format(verifiedNow);
 
     final ApiResult payload = <String, dynamic>{
       'user_id': userId,
@@ -605,6 +632,8 @@ class EmployeeService {
             body: jsonEncode(payload),
           )
           .timeout(const Duration(seconds: 12));
+
+      await _syncServerAnchorFromResponse(response);
 
       if (response.statusCode == 401) {
         await SessionGuard.forceLogout();
