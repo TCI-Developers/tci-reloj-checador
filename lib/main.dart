@@ -64,7 +64,7 @@ class _SplashGateState extends State< SplashGate > {
       backgroundColor: AppTheme.surfaceWhite,
       body: Center(
         child: Image.asset(
-          'assets/images/SPLASH-LOGO.png',
+          'assets/images/logo_tci_checkin.png',
           width: 240,
         ),
       ),

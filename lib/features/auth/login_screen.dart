@@ -72,7 +72,7 @@ class _LoginScreenState extends State< LoginScreen > {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Image.asset(
-                    'assets/images/IMAGOTIPO-TIMEGATE.png',
+                    'assets/images/logo_tci_checkin.png',
                     height: 160,
                     fit: BoxFit.contain,
                   ),
