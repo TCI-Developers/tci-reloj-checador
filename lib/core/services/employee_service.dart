@@ -27,6 +27,18 @@ class EmployeeService {
     } catch (_) {}
   }
 
+  String _safeTenantKey(SessionModel session) {
+    final String raw =
+        session.tenant.trim().isNotEmpty ? session.tenant.trim() : 'default';
+    return raw.toLowerCase().replaceAll(RegExp(r'[^a-z0-9_-]'), '_');
+  }
+
+  String _resolveTenantBaseUrl(SessionModel session) {
+    final String tenantUrl = session.normalizedApiUrl;
+    if (tenantUrl.isNotEmpty) return tenantUrl;
+    return AuthService.baseUrl;
+  }
+
   Future<HeadersMap> _getHeaders() async {
     final String? token = await _authService.getToken();
     return <String, String>{
@@ -41,27 +53,29 @@ class EmployeeService {
     return await getApplicationDocumentsDirectory();
   }
 
-  Future<File> _getCacheFile(int sucursalId) async {
+  Future<File> _getCacheFile(SessionModel session) async {
     final Directory dir = await _getPersistentDir();
-    return File('${dir.path}/timegate_cache_$sucursalId.json');
+    final String tenantKey = _safeTenantKey(session);
+    return File('${dir.path}/timegate_cache_${tenantKey}_${session.idSucursal}.json');
   }
 
-  Future<File> _getPendingChecksFile(int sucursalId) async {
+  Future<File> _getPendingChecksFile(SessionModel session) async {
     final Directory dir = await _getPersistentDir();
-    return File('${dir.path}/pending_checks_$sucursalId.json');
+    final String tenantKey = _safeTenantKey(session);
+    return File('${dir.path}/pending_checks_${tenantKey}_${session.idSucursal}.json');
   }
 
   Future<void> _saveEmployeesToCache(
-      int sucursalId, List<EmployeeModel> employees) async {
-    final File file = await _getCacheFile(sucursalId);
+      SessionModel session, List<EmployeeModel> employees) async {
+    final File file = await _getCacheFile(session);
     final List<ApiResult> jsonList =
         employees.map((EmployeeModel e) => e.toJson()).toList();
     await file.writeAsString(jsonEncode(jsonList));
   }
 
-  Future<List<EmployeeModel>?> getCachedEmployees(int sucursalId) async {
+  Future<List<EmployeeModel>?> getCachedEmployees(SessionModel session) async {
     try {
-      final File file = await _getCacheFile(sucursalId);
+      final File file = await _getCacheFile(session);
       if (!await file.exists()) return null;
 
       final String raw = await file.readAsString();
@@ -77,9 +91,9 @@ class EmployeeService {
     }
   }
 
-  Future<List<ApiResult>> _readPendingQueue(int sucursalId) async {
+  Future<List<ApiResult>> _readPendingQueue(SessionModel session) async {
     try {
-      final File file = await _getPendingChecksFile(sucursalId);
+      final File file = await _getPendingChecksFile(session);
       if (!await file.exists()) return <ApiResult>[];
 
       final String raw = await file.readAsString();
@@ -95,8 +109,8 @@ class EmployeeService {
   }
 
   Future<void> _writePendingQueue(
-      int sucursalId, List<ApiResult> queue) async {
-    final File file = await _getPendingChecksFile(sucursalId);
+      SessionModel session, List<ApiResult> queue) async {
+    final File file = await _getPendingChecksFile(session);
     if (queue.isEmpty) {
       if (await file.exists()) {
         await file.delete();
@@ -106,17 +120,18 @@ class EmployeeService {
     await file.writeAsString(jsonEncode(queue));
   }
 
-  Future<int> _enqueuePendingCheck(int sucursalId, ApiResult payload) async {
-    final List<ApiResult> queue = await _readPendingQueue(sucursalId);
+  Future<int> _enqueuePendingCheck(
+      SessionModel session, ApiResult payload) async {
+    final List<ApiResult> queue = await _readPendingQueue(session);
     queue.add(payload);
-    await _writePendingQueue(sucursalId, queue);
+    await _writePendingQueue(session, queue);
     return queue.length;
   }
 
   Future<int> getPendingChecksCount() async {
     final SessionModel? session = await _authService.getSavedSession();
     if (session == null) return 0;
-    final List<ApiResult> queue = await _readPendingQueue(session.idSucursal);
+    final List<ApiResult> queue = await _readPendingQueue(session);
     return queue.length;
   }
 
@@ -154,7 +169,7 @@ class EmployeeService {
       };
     }
 
-    final List<ApiResult> queue = await _readPendingQueue(session.idSucursal);
+    final List<ApiResult> queue = await _readPendingQueue(session);
     if (queue.isEmpty) {
       return <String, dynamic>{
         'success': true,
@@ -164,7 +179,8 @@ class EmployeeService {
       };
     }
 
-    final Uri url = Uri.parse('${AuthService.baseUrl}/checks');
+    final String baseUrl = _resolveTenantBaseUrl(session);
+    final Uri url = Uri.parse('$baseUrl/checks');
     final HeadersMap headers = await _getHeaders();
     int syncedCount = 0;
     int discardedCount = 0;
@@ -184,7 +200,7 @@ class EmployeeService {
         await _syncServerAnchorFromResponse(response);
 
         if (response.statusCode == 401) {
-          await _writePendingQueue(session.idSucursal, remainingQueue);
+          await _writePendingQueue(session, remainingQueue);
           await SessionGuard.forceLogout();
           return <String, dynamic>{
             'success': false,
@@ -196,7 +212,7 @@ class EmployeeService {
         }
 
         if (response.statusCode >= 500) {
-          await _writePendingQueue(session.idSucursal, remainingQueue);
+          await _writePendingQueue(session, remainingQueue);
           return <String, dynamic>{
             'success': false,
             'synced': syncedCount,
@@ -216,7 +232,7 @@ class EmployeeService {
             }
           }
         } catch (_) {
-          await _writePendingQueue(session.idSucursal, remainingQueue);
+          await _writePendingQueue(session, remainingQueue);
           return <String, dynamic>{
             'success': false,
             'synced': syncedCount,
@@ -240,15 +256,15 @@ class EmployeeService {
             remainingQueue.removeAt(0);
           }
           syncedCount++;
-          await _writePendingQueue(session.idSucursal, remainingQueue);
+          await _writePendingQueue(session, remainingQueue);
         } else if (isRejectedByBusiness) {
           if (remainingQueue.isNotEmpty) {
             remainingQueue.removeAt(0);
           }
           discardedCount++;
-          await _writePendingQueue(session.idSucursal, remainingQueue);
+          await _writePendingQueue(session, remainingQueue);
         } else {
-          await _writePendingQueue(session.idSucursal, remainingQueue);
+          await _writePendingQueue(session, remainingQueue);
           return <String, dynamic>{
             'success': false,
             'synced': syncedCount,
@@ -259,7 +275,7 @@ class EmployeeService {
           };
         }
       } on SocketException {
-        await _writePendingQueue(session.idSucursal, remainingQueue);
+        await _writePendingQueue(session, remainingQueue);
         return <String, dynamic>{
           'success': false,
           'synced': syncedCount,
@@ -268,7 +284,7 @@ class EmployeeService {
           'message': 'Sin conexión a internet',
         };
       } on TimeoutException {
-        await _writePendingQueue(session.idSucursal, remainingQueue);
+        await _writePendingQueue(session, remainingQueue);
         return <String, dynamic>{
           'success': false,
           'synced': syncedCount,
@@ -277,7 +293,7 @@ class EmployeeService {
           'message': 'Tiempo de espera agotado al sincronizar',
         };
       } on http.ClientException {
-        await _writePendingQueue(session.idSucursal, remainingQueue);
+        await _writePendingQueue(session, remainingQueue);
         return <String, dynamic>{
           'success': false,
           'synced': syncedCount,
@@ -286,7 +302,7 @@ class EmployeeService {
           'message': 'Sin conexión con el servidor',
         };
       } on HandshakeException {
-        await _writePendingQueue(session.idSucursal, remainingQueue);
+        await _writePendingQueue(session, remainingQueue);
         return <String, dynamic>{
           'success': false,
           'synced': syncedCount,
@@ -295,7 +311,7 @@ class EmployeeService {
           'message': 'Error de conexión segura con el servidor',
         };
       } on OSError {
-        await _writePendingQueue(session.idSucursal, remainingQueue);
+        await _writePendingQueue(session, remainingQueue);
         return <String, dynamic>{
           'success': false,
           'synced': syncedCount,
@@ -304,7 +320,7 @@ class EmployeeService {
           'message': 'Red no disponible en el dispositivo',
         };
       } catch (e) {
-        await _writePendingQueue(session.idSucursal, remainingQueue);
+        await _writePendingQueue(session, remainingQueue);
         return <String, dynamic>{
           'success': false,
           'synced': syncedCount,
@@ -334,8 +350,7 @@ class EmployeeService {
     }
 
     if (!forceRefresh) {
-      final List<EmployeeModel>? cached =
-          await getCachedEmployees(session.idSucursal);
+      final List<EmployeeModel>? cached = await getCachedEmployees(session);
       if (cached != null && cached.isNotEmpty) {
         return <String, dynamic>{
           'success': true,
@@ -345,9 +360,8 @@ class EmployeeService {
       }
     }
 
-    final Uri url = Uri.parse(
-      '${AuthService.baseUrl}/sucursal-users/${session.idSucursal}',
-    );
+    final String baseUrl = _resolveTenantBaseUrl(session);
+    final Uri url = Uri.parse('$baseUrl/sucursal-users/${session.idSucursal}');
 
     try {
       final http.Response response = await http
@@ -380,7 +394,7 @@ class EmployeeService {
                 EmployeeModel.fromJson(ApiResult.from(item as Map)))
             .toList();
 
-        await _saveEmployeesToCache(session.idSucursal, employees);
+        await _saveEmployeesToCache(session, employees);
 
         return <String, dynamic>{
           'success': true,
@@ -415,7 +429,8 @@ class EmployeeService {
       };
     }
 
-    final Uri url = Uri.parse('${AuthService.baseUrl}/registro-facial');
+    final String baseUrl = _resolveTenantBaseUrl(session);
+    final Uri url = Uri.parse('$baseUrl/registro-facial');
 
     try {
       final http.Response response = await http
@@ -518,7 +533,8 @@ class EmployeeService {
         ),
       ).timeout(const Duration(milliseconds: 1200));
 
-      return '${position.latitude.toStringAsFixed(6)},' '${position.longitude.toStringAsFixed(6)}';
+      return '${position.latitude.toStringAsFixed(6)},'
+          '${position.longitude.toStringAsFixed(6)}';
     } catch (_) {
       try {
         final Position? lastPosition =
@@ -528,7 +544,8 @@ class EmployeeService {
         );
 
         if (lastPosition != null) {
-          return '${lastPosition.latitude.toStringAsFixed(6)},' '${lastPosition.longitude.toStringAsFixed(6)}';
+          return '${lastPosition.latitude.toStringAsFixed(6)},'
+              '${lastPosition.longitude.toStringAsFixed(6)}';
         }
       } catch (_) {}
 
@@ -537,13 +554,13 @@ class EmployeeService {
   }
 
   Future<ApiResult> _saveOfflineAndBuildResult({
-    required int sucursalId,
+    required SessionModel session,
     required ApiResult payload,
     required bool isCheckIn,
     required String timestamp,
     required String coordinates,
   }) async {
-    final int pendingTotal = await _enqueuePendingCheck(sucursalId, payload);
+    final int pendingTotal = await _enqueuePendingCheck(session, payload);
     return <String, dynamic>{
       'success': true,
       'offline': true,
@@ -613,7 +630,7 @@ class EmployeeService {
 
       if (remainingBeforeCurrent > 0) {
         return await _saveOfflineAndBuildResult(
-          sucursalId: session.idSucursal,
+          session: session,
           payload: payload,
           isCheckIn: isCheckIn,
           timestamp: nowFormatted,
@@ -622,7 +639,8 @@ class EmployeeService {
       }
     }
 
-    final Uri url = Uri.parse('${AuthService.baseUrl}/checks');
+    final String baseUrl = _resolveTenantBaseUrl(session);
+    final Uri url = Uri.parse('$baseUrl/checks');
 
     try {
       final http.Response response = await http
@@ -645,7 +663,7 @@ class EmployeeService {
 
       if (response.statusCode >= 500) {
         return await _saveOfflineAndBuildResult(
-          sucursalId: session.idSucursal,
+          session: session,
           payload: payload,
           isCheckIn: isCheckIn,
           timestamp: nowFormatted,
@@ -663,7 +681,7 @@ class EmployeeService {
         }
       } catch (_) {
         return await _saveOfflineAndBuildResult(
-          sucursalId: session.idSucursal,
+          session: session,
           payload: payload,
           isCheckIn: isCheckIn,
           timestamp: nowFormatted,
@@ -711,7 +729,7 @@ class EmployeeService {
       }
     } on SocketException {
       return await _saveOfflineAndBuildResult(
-        sucursalId: session.idSucursal,
+        session: session,
         payload: payload,
         isCheckIn: isCheckIn,
         timestamp: nowFormatted,
@@ -719,7 +737,7 @@ class EmployeeService {
       );
     } on TimeoutException {
       return await _saveOfflineAndBuildResult(
-        sucursalId: session.idSucursal,
+        session: session,
         payload: payload,
         isCheckIn: isCheckIn,
         timestamp: nowFormatted,
@@ -727,7 +745,7 @@ class EmployeeService {
       );
     } on http.ClientException {
       return await _saveOfflineAndBuildResult(
-        sucursalId: session.idSucursal,
+        session: session,
         payload: payload,
         isCheckIn: isCheckIn,
         timestamp: nowFormatted,
@@ -735,7 +753,7 @@ class EmployeeService {
       );
     } on HandshakeException {
       return await _saveOfflineAndBuildResult(
-        sucursalId: session.idSucursal,
+        session: session,
         payload: payload,
         isCheckIn: isCheckIn,
         timestamp: nowFormatted,
@@ -743,7 +761,7 @@ class EmployeeService {
       );
     } on OSError {
       return await _saveOfflineAndBuildResult(
-        sucursalId: session.idSucursal,
+        session: session,
         payload: payload,
         isCheckIn: isCheckIn,
         timestamp: nowFormatted,
