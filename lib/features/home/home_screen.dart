@@ -23,7 +23,7 @@ class HomeScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('TIME GATE'),
+        title: const Text('TCI CHECK-IN'),
         actions: [
           IconButton(
             icon: const Icon(Icons.logout),
